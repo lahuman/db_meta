@@ -9,10 +9,12 @@ from functools import lru_cache
 from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, func, insert, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased, lazyload
 
-from dictionary.models import Audit, Domain, Mapping, Policy, Session, Term, TermWord, Word
+from dictionary.lookup import lookup_digest, lookup_entries
+from dictionary.models import Audit, Domain, LookupKey, Mapping, Policy, Session, Term, TermWord, Word
 from dictionary.rules import INPUTS, RuleError, compose, identifier_issue, normalize, pg_type, validate_domain
 
 
@@ -59,7 +61,7 @@ def record(db, kind, key):
     return row
 
 
-def apply_record(db, kind, key, version, data, actor):
+def apply_record(db, kind, key, version, data, actor, *, new_id=None):
     data = INPUTS[kind].model_validate(data)
     values = data.model_dump()
     values["name"] = unicodedata.normalize("NFC", data.name)
@@ -71,7 +73,7 @@ def apply_record(db, kind, key, version, data, actor):
         before = snapshot(row)
         row.record_version += 1
     else:
-        row = MODELS[kind](id=str(uuid4()), created_by=actor, record_version=1)
+        row = MODELS[kind](id=new_id or str(uuid4()), created_by=actor, record_version=1)
     if kind == "domains":
         validate_domain(data)
         rows = {mapping.dbms: mapping for mapping in row.mappings}
@@ -93,6 +95,10 @@ def apply_record(db, kind, key, version, data, actor):
     row.updated_by = actor
     db.add(row)
     db.flush()
+    if kind in {"words", "terms"}:
+        if key:
+            db.execute(delete(LookupKey).where(LookupKey.record_id == key))
+        db.execute(insert(LookupKey), lookup_entries(kind, row.id, values))
     if kind == "terms":
         db.expire(row, ["domain"])
     return row, before
@@ -117,15 +123,20 @@ def check_terms(db, naming):
             raise RuleError("PHYSICAL_NAME", "단어 조합 및 식별자 정책에 맞는 물리명을 입력하세요.", {**detail, "expected": expected})
 
 
+def change_confirmation(revision, changes, naming, reason):
+    return hashlib.sha256(json.dumps([revision, changes, naming, reason], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None, naming=None, require_confirmation=False):
     if not reason.strip():
         raise RuleError("REASON_REQUIRED", "변경 사유를 입력하세요.")
-    signature = hashlib.sha256(json.dumps([policy.revision, changes, naming, reason], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    signature = change_confirmation(policy.revision, changes, naming, reason)
     audit = []
     impacts = set()
     for change in changes:
         kind, key = change["kind"], change.get("id")
-        row, before = apply_record(db, kind, key, change.get("record_version"), change["data"], actor)
+        row, before = apply_record(db, kind, key, change.get("record_version"), change["data"], actor,
+                                   new_id=change.get("new_id"))
         after = snapshot(row)
         audit.append((kind, row.id, before, after))
         fields = {
@@ -242,20 +253,28 @@ def term_detail(row, target):
 
 
 def resolve(db, policy, names, target):
-    terms = list(db.scalars(select(Term).order_by(Term.name, Term.id)))
-    words = list(db.scalars(select(Word).where(Word.status == "ACTIVE").order_by(Word.name, Word.id)))
+    normalized = [normalize(name) for name in names]
+    keys = [lookup_digest(name) for name in normalized]
+    matches = {}
+    statement = (
+        select(Term, LookupKey.kind, LookupKey.digest)
+        .join(LookupKey, LookupKey.record_id == Term.id)
+        .where(LookupKey.kind.in_(("term_name", "term_physical_normalized", "term_synonym")),
+               LookupKey.digest.in_(keys), Term.status.in_(("ACTIVE", "DEPRECATED")))
+        .order_by(Term.name, Term.id)
+    )
+    for term, kind, digest in db.execute(statement):
+        status = ("DEPRECATED" if term.status == "DEPRECATED" else
+                  "ALIAS_MATCH" if kind == "term_synonym" else "EXACT_MATCH")
+        matches.setdefault((digest, status), {})[term.id] = term
+
     results = []
-    for name in names:
-        needle = normalize(name)
+    for name, needle, digest in zip(names, normalized, keys, strict=True):
         compact = needle.replace(" ", "")
-        found = [term for term in terms if term.status == "ACTIVE" and needle in {normalize(term.name), normalize(term.physical_name)}]
-        status = "EXACT_MATCH"
-        if not found:
-            found = [term for term in terms if term.status == "ACTIVE" and any(needle == normalize(alias) for alias in term.synonyms)]
-            status = "ALIAS_MATCH"
-        if not found:
-            found = [term for term in terms if term.status == "DEPRECATED" and any(needle == normalize(value) for value in [term.name, term.physical_name, *term.synonyms])]
-            status = "DEPRECATED"
+        for status in ("EXACT_MATCH", "ALIAS_MATCH", "DEPRECATED"):
+            found = list(matches.get((digest, status), {}).values())
+            if found:
+                break
         if found:
             if len(found) == 1:
                 detail = term_detail(found[0], target)
@@ -265,7 +284,9 @@ def resolve(db, policy, names, target):
                 results.append({"input": name, "status": "AMBIGUOUS", "reason": status, "terms": [term_detail(term, target) for term in found],
                                 "ready_for_generation": False, "mapping_status": "NOT_APPLICABLE"})
             continue
-        segments = [(normalize(word.name).replace(" ", ""), word) for word in words]
+        words = decomposition_words(db, compact)
+        segments = [(normalize(word.name).replace(" ", ""), word) for word in words
+                    if normalize(word.name).replace(" ", "")]
         forbidden = [(normalize(alias).replace(" ", ""), word, guidance) for word in words for alias, guidance in word.forbidden_aliases.items() if normalize(alias)]
         blocked = [{"alias": alias, "word_id": word.id, "replacement": word.name, "guidance": guidance}
                    for alias, word, guidance in forbidden if alias in compact]
@@ -287,9 +308,10 @@ def resolve(db, policy, names, target):
 
         paths = split(0) if compact else []
         candidates = []
+        options = candidate_domains(db, {path[-1].id for path in paths})
         for path in paths:
             physical = compose(path, policy.naming)
-            choices = sorted({(term.domain_id, term.domain.name) for term in terms if term.status == "ACTIVE" and term.words and term.words[-1].word_id == path[-1].id})
+            choices = options.get(path[-1].id, [])
             candidates.append({
                 "physical_name": physical, "word_ids": [word.id for word in path],
                 "words": [snapshot(word) for word in path],
@@ -303,10 +325,63 @@ def resolve(db, policy, names, target):
     return results
 
 
+def decomposition_words(db, compact):
+    if not compact:
+        return []
+    substring_position = func.instr if db.bind.dialect.name == "sqlite" else func.strpos
+    ids = select(LookupKey.record_id).where(
+        LookupKey.kind.in_(("word_name", "word_forbidden")),
+        LookupKey.value != "",
+        substring_position(compact, LookupKey.value) > 0,
+    )
+    return list(db.scalars(select(Word).where(
+        Word.status == "ACTIVE", Word.id.in_(ids),
+    ).order_by(Word.name, Word.id)))
+
+
+def candidate_domains(db, word_ids):
+    if not word_ids:
+        return {}
+    later = aliased(TermWord)
+    has_later_word = select(later.term_id).where(
+        later.term_id == TermWord.term_id, later.position > TermWord.position,
+    ).exists()
+    query = (
+        select(TermWord.word_id, Domain.id, Domain.name)
+        .join(Term, Term.id == TermWord.term_id)
+        .join(Domain, Domain.id == Term.domain_id)
+        .where(TermWord.word_id.in_(word_ids), Term.status == "ACTIVE", ~has_later_word)
+        .distinct()
+    )
+    result = {}
+    for word_id, domain_id, name in db.execute(query):
+        result.setdefault(word_id, []).append((domain_id, name))
+    return {word_id: sorted(choices) for word_id, choices in result.items()}
+
+
 def validate(db, policy, columns, target):
     issues, applied = [], []
     seen = set()
-    terms = list(db.scalars(select(Term)))
+    ids = {col.term_id for col in columns if col.term_id}
+    name_keys = {lookup_digest(normalize(col.logical_name)) for col in columns if not col.term_id and col.logical_name}
+    physical_keys = {lookup_digest(col.physical_name) for col in columns if not col.term_id and not col.logical_name}
+    filters = []
+    if ids:
+        filters.append(Term.id.in_(ids))
+    if name_keys or physical_keys:
+        selector = select(LookupKey.record_id).where(or_(
+            (LookupKey.kind == "term_name") & LookupKey.digest.in_(name_keys),
+            (LookupKey.kind == "term_physical") & LookupKey.digest.in_(physical_keys),
+        ))
+        filters.append(Term.id.in_(selector))
+    terms = db.scalars(select(Term).options(lazyload(Term.words)).where(
+        or_(*filters),
+    ))
+    by_id, by_name, by_physical = {}, {}, {}
+    for term in terms:
+        by_id[term.id] = term
+        by_name.setdefault(normalize(term.name), term)
+        by_physical[term.physical_name] = term
     for col in columns:
         def issue(code, expected, actual, guidance, incomplete=False):
             issues.append({"rule_code": code, "table": col.table, "column": col.physical_name, "expected": expected,
@@ -321,8 +396,8 @@ def validate(db, policy, columns, target):
             violation = identifier_issue(col.physical_name, policy.naming, col.quoted)
             if violation:
                 issue(violation, policy.naming, col.physical_name, "식별자 규칙과 인용 여부를 확인하세요.")
-        term = next((row for row in terms if row.id == col.term_id), None) if col.term_id else next(
-            (row for row in terms if (normalize(row.name) == normalize(col.logical_name) if col.logical_name else row.physical_name == col.physical_name)), None)
+        term = (by_id.get(col.term_id) if col.term_id else
+                by_name.get(normalize(col.logical_name)) if col.logical_name else by_physical.get(col.physical_name))
         if term is None:
             issue("UNKNOWN_TERM_ID" if col.term_id else "UNREGISTERED_TERM", "활성 등록 용어", col.term_id or col.logical_name or col.physical_name, "용어를 조회하고 term_id를 지정하세요.", not col.term_id)
             continue

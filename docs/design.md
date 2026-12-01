@@ -24,7 +24,7 @@
 - 활성 정식 논리명·물리명, 활성 용어 동의어, 사용 중지 용어, 사전 기반 단어 분해 순서로 확인합니다. 부분검색은 탐색에 사용합니다. 단어 분해 후보는 결정론적 순서로 최대 20개이며 등록 용어를 만들지 않습니다.
 - PostgreSQL 17의 컬럼 식별자와 지원 타입을 검사합니다. 소문자 정책은 예약어 조합의 활성 등록을 막고 대문자 정책은 컬럼 인용을 요구합니다. 지원 타입에는 문자열, 정수, 논리형, 날짜, numeric, 시간대 유무를 구분하는 timestamp가 포함됩니다. 의미가 같은 타입 별칭과 기본 정밀도를 정규화합니다.
 - PostgreSQL VARCHAR와 CHAR는 문자 단위입니다. 바이트 길이처럼 추가 조건이 필요한 매핑은 조건부로 저장합니다. MySQL·Oracle 등 다른 DBMS는 매핑 저장만 지원합니다. 매핑 검증 버전은 조회 결과에 포함되며 검증 대상 DBMS의 실제 서버 버전은 서비스가 감지하지 않습니다.
-- 제출된 구조화 컬럼에 대해 `PASS`, `FAIL`, `INCOMPLETE`를 반환합니다. 실제 DB 스캔, 데이터 값 및 CHECK 생성 여부, PK·FK·NULL·기본값, SQL 문법 검증, 과거 revision 조회는 구현 범위 밖입니다.
+- 구조화 컬럼과 PostgreSQL `CREATE TABLE`에서 추출한 컬럼에 대해 같은 검증기로 `PASS`, `FAIL`, `INCOMPLETE`를 반환합니다. DDL 파싱에는 PostgreSQL 17 문법을 따르는 pglast 7 계열을 사용합니다. 실제 SQL 실행, DB 스캔, 데이터 값, CHECK·PK·FK·NULL·기본값 검증, 과거 revision 조회는 범위 밖입니다. [pglast 공식 문서](https://pglast.readthedocs.io/en/v7/)
 - 검색은 단일 소규모 공통 사전 전제에서 DB 상태 필터와 Python 유니코드 정규화를 사용합니다. 고유·참조 인덱스가 있으며 부분 일치 전문 인덱스는 두지 않았습니다.
 
 PostgreSQL 예약어의 기준은 [PostgreSQL 17 키워드 부록](https://www.postgresql.org/docs/17/sql-keywords-appendix.html)입니다.

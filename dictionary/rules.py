@@ -2,7 +2,7 @@ import re
 import unicodedata
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 
 Status = Literal["DRAFT", "ACTIVE", "DEPRECATED"]
@@ -28,15 +28,25 @@ class WordInput(RecordInput):
     is_type_word: bool = False
 
 
+def _validate_physical_precision(value: int | None, info: ValidationInfo) -> int | None:
+    physical_type = info.data.get("physical_type")
+    if value == 0 and physical_type is not None:
+        if pg_type(physical_type, precision=value) not in {("timestamp", 0), ("timestamptz", 0)}:
+            raise ValueError("정밀도 0은 timestamp 또는 timestamptz에만 사용할 수 있습니다.")
+    return value
+
+
 class MappingInput(Input):
     dbms: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     verified_version: str = Field(min_length=1)
     physical_type: str = Field(min_length=1, max_length=200)
     length: int | None = Field(default=None, gt=0)
-    precision: int | None = Field(default=None, gt=0)
+    precision: int | None = Field(default=None, ge=0)
     scale: int | None = Field(default=None, ge=0)
     conditions: str = ""
     verification: Literal["VERIFIED", "CONDITIONAL", "UNVERIFIED"] = "UNVERIFIED"
+
+    validate_precision = field_validator("precision")(_validate_physical_precision)
 
 
 class DomainInput(RecordInput):
@@ -70,8 +80,10 @@ class Column(Input):
     term_id: str | None = None
     quoted: bool = False
     length: int | None = Field(default=None, gt=0)
-    precision: int | None = Field(default=None, gt=0)
+    precision: int | None = Field(default=None, ge=0)
     scale: int | None = Field(default=None, ge=0)
+
+    validate_precision = field_validator("precision")(_validate_physical_precision)
 
 
 class RuleError(ValueError):

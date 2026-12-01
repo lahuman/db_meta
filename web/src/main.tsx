@@ -140,7 +140,7 @@ function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; a
     { accessorKey: "definition", header: "정의", cell: ({ row }) => <>{row.original.definition}{!!row.original.matched_synonyms?.length && <small className="alias">동의어 일치 · {row.original.matched_synonyms.join(", ")}</small>}</> },
     { accessorKey: "status", header: "상태", cell: ({ row }) => <Status value={row.original.status} /> },
     { accessorKey: "source", header: "출처", cell: ({ row }) =>
-      <span className="source" title={row.original.source === "MOIS_2025_11" ? "공공데이터 공통표준 8차 · 2025.11" : undefined}>{sourceNames[row.original.source] ?? row.original.source}</span> },
+      <span className="source" title={row.original.source.startsWith("MOIS_") ? row.original.source : undefined}>{row.original.source.startsWith("MOIS_") ? "행정안전부" : sourceNames[row.original.source] ?? row.original.source}</span> },
   ]
   const table = useReactTable({ data: items?.items ?? [], columns, state: { sorting }, getCoreRowModel: getCoreRowModel(),
     manualSorting: true, enableMultiSort: false, onSortingChange: update => filter({ page: 1, sorting: typeof update === "function" ? update(sorting) : update }) })
@@ -336,7 +336,97 @@ function CsvScreen({ admin, onRevision }: { admin: boolean; onRevision: (n: numb
         <Json value={result.result.errors?.length ? result.result.errors : result.result.changes} />
         {result.result.confirmation && <button className="primary" disabled={busy} onClick={() => void upload(false)}>확인하고 전체 반영</button>}
       </div>}
-    </section></>
+    </section>{admin && <PublicReleaseScreen onRevision={onRevision} />}</>
+}
+
+type ReleaseKey = [Kind, string]
+type ReleaseChange = {
+  kind: Kind; name: string; action: "ADD" | "UPDATE" | "RETIRE"; conflict: "LOCAL_EDIT" | "LOCAL_COLLISION" | null;
+  current: unknown; baseline: unknown; proposed: unknown; requires?: ReleaseKey[]; affected_terms?: string[]
+}
+const releaseActions = { ADD: "추가", UPDATE: "변경", RETIRE: "폐기" }
+
+function PublicReleaseScreen({ onRevision }: { onRevision: (n: number) => void }) {
+  const [release, setRelease] = useState("")
+  const [file, setFile] = useState<File>()
+  const [reason, setReason] = useState("")
+  const [preview, setPreview] = useState<Envelope<{ confirmation: string; changes: ReleaseChange[] }>>()
+  const [selected, setSelected] = useState<Map<string, ReleaseKey>>(new Map())
+  const [page, setPage] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+  const [error, setError] = useState("")
+  const changes = preview?.result.changes ?? []
+
+  function reset() { setPreview(undefined); setSelected(new Map()); setPage(0); setMessage(""); setError("") }
+
+  async function submit(event: FormEvent, apply: boolean) {
+    event.preventDefault()
+    if (!file) return
+    if (!apply) reset()
+    setBusy(true); setError("")
+    try {
+      const payload = { release, snapshot: JSON.parse(await file.text()) }
+      if (apply && preview) {
+        const response = await api<Envelope<{ approved: number }>>("/public-releases/apply", "POST", {
+          ...payload, reason, selected: [...selected.values()], confirmation: preview.result.confirmation,
+          expected_revision: preview.dictionary_revision,
+        })
+        reset()
+        setMessage(`${response.result.approved}건을 리비전 ${response.dictionary_revision}에 반영했습니다.`)
+        onRevision(response.dictionary_revision)
+      } else {
+        setPreview(await api("/public-releases/preview", "POST", payload))
+      }
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  return <section className="panel editor">
+    <h2>공공 표준 개정판</h2>
+    <form onSubmit={event => void submit(event, false)}>
+      <Field name="public-release" label="개정판 식별자"><input id="public-release" value={release} placeholder="MOIS_YYYY_MM"
+        pattern="MOIS_[0-9]{4}_(0[1-9]|1[0-2])" required disabled={busy}
+        onChange={event => { setRelease(event.target.value); reset() }} /></Field>
+      <Field name="public-release-file" label="공공 표준 전체 스냅샷 JSON"><input id="public-release-file" type="file" accept=".json,application/json"
+        required disabled={busy} onChange={event => { setFile(event.target.files?.[0]); reset() }} /></Field>
+      <Button type="submit" variant="primary" label="개정판 미리보기" isLoading={busy && !preview} />
+    </form>
+    {error && <p role="alert" className="error">{error}</p>}
+    {message && <p role="status">{message}</p>}
+    {preview && <form onSubmit={event => void submit(event, true)}>
+      <p role="status">{changes.length
+        ? Object.entries(releaseActions).map(([action, label]) => `${label} ${changes.filter(row => row.action === action).length}건`).join(" · ") +
+          ` · 충돌 ${changes.filter(row => row.conflict).length}건 · 선택 ${selected.size}건`
+        : "반영할 변경이 없습니다."}</p>
+      {changes.slice(page * 25, (page + 1) * 25).map(row => {
+        const pair: ReleaseKey = [row.kind, row.name]
+        const key = JSON.stringify(pair)
+        return <div key={key}>
+          <label><input type="checkbox" checked={selected.has(key)} disabled={busy || !!row.conflict} onChange={event => {
+            const next = new Map(selected)
+            if (event.target.checked) next.set(key, pair)
+            else next.delete(key)
+            setSelected(next)
+          }} /> {releaseActions[row.action]} · {kinds[row.kind]} · {row.name}</label>
+          {row.conflict && <span role="status"> · {row.conflict === "LOCAL_EDIT" ? "내부 편집 충돌" : "기존 항목과 중복"}</span>}
+          <details><summary>변경 내용</summary>
+            <Json value={{ 이전공공표준: row.baseline, 현재사전: row.current, 개정안: row.proposed,
+              함께승인할항목: row.requires, 영향받는활성용어: row.affected_terms }} />
+          </details>
+        </div>
+      })}
+      {changes.length > 25 && <div className="inline">
+        <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>이전</button>
+        <span>{page + 1} / {Math.ceil(changes.length / 25)}</span>
+        <button type="button" disabled={(page + 1) * 25 >= changes.length} onClick={() => setPage(page + 1)}>다음</button>
+      </div>}
+      {!!changes.length && <>
+        <Field name="release-reason" label="승인 사유"><input id="release-reason" required value={reason} maxLength={200}
+          onChange={event => setReason(event.target.value)} /></Field>
+        <Button type="submit" variant="primary" label="선택 항목 승인·반영" isLoading={busy} isDisabled={!selected.size} />
+      </>}
+    </form>}
+  </section>
 }
 
 function AgentScreen({ user, revision }: { user: Session; revision: number }) {

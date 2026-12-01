@@ -20,8 +20,9 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.routing import Route
 
 from dictionary.auth import COOKIE, PASSWORDS, PUBLIC_URL, admin, authenticate, credentials_user, csrf, current_user, digest, issue
-from dictionary.contracts import CsvImport, DomainQuery, Edit, Resolve, Search, Target, TermQuery, Validate
+from dictionary.contracts import CsvImport, DomainQuery, Edit, PublicRelease, PublicReleaseApproval, Resolve, Search, Target, TermQuery, Validate
 from dictionary.models import Audit, Credential, Session, Term, TermWord, User
+from dictionary.public_release import approve_release, plan_release
 from dictionary.rules import Input, Kind, RuleError
 from dictionary.service import apply_record, check_terms, csv_changes, dictionary, envelope, export_csv, mutate, record, snapshot
 from dictionary.tools import TOOLS, run
@@ -321,6 +322,19 @@ def import_csv(data: CsvImport, user: Admin, request: Request):
         if preview:
             db.rollback()
         return response
+
+
+@app.post(API + "/public-releases/preview")
+def preview_public_release(data: PublicRelease, _: Admin):
+    with dictionary() as (db, policy):
+        confirmation, changes, *_ = plan_release(db, policy, data)
+        return envelope(policy, {"confirmation": confirmation, "changes": list(changes.values())})
+
+
+@app.post(API + "/public-releases/apply")
+def apply_public_release(data: PublicReleaseApproval, user: Admin):
+    with dictionary(write=True, expected_revision=data.expected_revision) as (db, policy):
+        return envelope(policy, approve_release(db, policy, data, user.username))
 
 
 @app.get(API + "/audit")

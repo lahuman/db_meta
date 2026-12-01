@@ -5,7 +5,8 @@ from uuid import uuid4
 
 from sqlalchemy import func, insert, select
 
-from dictionary.models import Audit, Domain, Mapping, Term, TermWord, User, Word, now
+from dictionary.lookup import lookup_entries
+from dictionary.models import Audit, Domain, LookupKey, Mapping, Term, TermWord, User, Word, now
 from dictionary.rules import INPUTS, validate_domain
 from dictionary.service import check_terms, dictionary
 
@@ -35,6 +36,7 @@ def seed_public(db, policy, actor):
 
     for kind, model in (("words", Word), ("domains", Domain), ("terms", Term)):
         records = []
+        keys = []
         for incoming in raw[kind]:
             data = {**incoming, **common_fields}
             if kind == "terms":
@@ -60,8 +62,11 @@ def seed_public(db, policy, actor):
                              for index, word_id in enumerate(values.pop("word_ids"), 1))
                 after["logical_name"] = checked.name
             records.append(values)
+            keys.extend(lookup_entries(kind, record_id, values))
             audit.append({**audit_fields, "record_id": record_id, "kind": kind, "after": after})
         db.execute(insert(model), records)
+        if keys:
+            db.execute(insert(LookupKey), keys)
     db.execute(insert(Mapping), mappings)
     db.execute(insert(TermWord), links)
     check_terms(db, policy.naming)

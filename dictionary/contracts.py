@@ -46,11 +46,14 @@ class Table(Input):
 class Validate(Revision, Target):
     columns: list[Column] = Field(default_factory=list, max_length=500)
     tables: list[Table] = Field(default_factory=list, max_length=100)
+    ddl: str | None = Field(default=None, min_length=1, max_length=100_000, description="PostgreSQL CREATE TABLE SQL")
 
     @model_validator(mode="after")
     def check_columns(self):
-        if bool(self.columns) == bool(self.tables) or sum(len(table.columns) for table in self.tables) > 500:
-            raise ValueError("columns 또는 tables 중 하나로 최대 500개 컬럼을 제출하세요.")
+        if sum((bool(self.columns), bool(self.tables), self.ddl is not None)) != 1 or sum(len(table.columns) for table in self.tables) > 500:
+            raise ValueError("columns, tables, ddl 중 하나로 최대 500개 컬럼을 제출하세요.")
+        if self.ddl is not None and self.target_dbms != "postgresql":
+            raise ValueError("DDL 입력은 PostgreSQL만 지원합니다.")
         return self
 
 
@@ -79,3 +82,29 @@ class CsvImport(Revision):
     content: str = Field(max_length=1_000_000)
     reason: Name
     confirmation: str | None = None
+
+
+class ReleaseSnapshot(Input):
+    workbook_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    counts: dict[Kind, int]
+    words: list[dict] = Field(min_length=1, max_length=10_000)
+    domains: list[dict] = Field(min_length=1, max_length=2_000)
+    terms: list[dict] = Field(min_length=1, max_length=30_000)
+
+    @model_validator(mode="after")
+    def check_counts(self):
+        if self.counts != {kind: len(getattr(self, kind)) for kind in ("words", "domains", "terms")}:
+            raise ValueError("공식 개정판의 전체 항목 수와 변환된 데이터의 항목 수가 일치해야 합니다.")
+        return self
+
+
+class PublicRelease(Input):
+    release: str = Field(pattern=r"^MOIS_[0-9]{4}_(0[1-9]|1[0-2])$")
+    snapshot: ReleaseSnapshot
+
+
+class PublicReleaseApproval(PublicRelease):
+    expected_revision: int = Field(ge=0)
+    confirmation: str = Field(pattern=r"^[a-f0-9]{64}$")
+    selected: list[tuple[Kind, Name]] = Field(min_length=1, max_length=30_000)
+    reason: Name

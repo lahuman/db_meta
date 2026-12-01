@@ -3,6 +3,7 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict
 
 from dictionary.contracts import DomainQuery, Resolve, Search, Target, TermQuery, Validate
+from dictionary.ddl import extract_columns
 from dictionary.service import dictionary, envelope, mapping_for, record, resolve, search, snapshot, term_detail, validate
 
 
@@ -14,7 +15,7 @@ GUIDE = (
     "기존 컬럼과 차이를 보고하고 이름 변경 및 데이터 마이그레이션 영향은 별도로 검토합니다.",
     "프로퍼티 이름은 코드 관례를 따르고 ORM에 실제 표준 물리명을 명시합니다.",
     "PK, FK, NULL, 기본값, 자동증가는 업무 요구와 기존 스키마를 근거로 결정합니다.",
-    "생성한 실제 결과에서 구조화 컬럼 정의를 추출하여 validate_schema를 호출합니다.",
+    "생성한 PostgreSQL CREATE TABLE DDL 또는 실제 구조화 컬럼 정의로 validate_schema를 호출합니다.",
     "FAIL은 수정 후 다시 검증하며, INCOMPLETE는 미확인 항목을 보고합니다.",
     "REVISION_MISMATCH이면 다시 조회하고 생성 결과를 재검토합니다.",
     "연결 실패, 미검증 및 미해결 항목이 있는 결과는 표준 검증 완료로 보고할 수 없습니다.",
@@ -114,7 +115,7 @@ TOOLS = {
     "get_term": (TermQuery, Envelope[TermResult], "용어 ID의 순서 있는 단어 구성과 연결 도메인 및 대상 매핑을 조회합니다."),
     "get_domain": (DomainQuery, Envelope[DomainResult], "도메인 ID의 논리 제약과 DBMS별 물리 타입을 조회합니다."),
     "resolve_terms": (Resolve, Envelope[list[Resolution]], "여러 논리명을 등록 용어, 동의어 또는 조합 후보로 해석합니다."),
-    "validate_schema": (Validate, Envelope[ValidationResult], "구조화 컬럼의 이름과 물리 타입을 사전 기준으로 검증합니다."),
+    "validate_schema": (Validate, Envelope[ValidationResult], "구조화 컬럼 또는 PostgreSQL CREATE TABLE의 컬럼명과 물리 타입을 사전 기준으로 검증합니다."),
 }
 
 
@@ -135,6 +136,9 @@ def run(name, request):
         elif name == "resolve_terms":
             result = resolve(db, policy, request.logical_names, target)
         else:
-            columns = request.columns or [column.model_copy(update={"table": table.name}) for table in request.tables for column in table.columns]
+            if request.ddl is not None:
+                columns = extract_columns(request.ddl)
+            else:
+                columns = request.columns or [column.model_copy(update={"table": table.name}) for table in request.tables for column in table.columns]
             result = validate(db, policy, columns, target)
         return envelope(policy, result)

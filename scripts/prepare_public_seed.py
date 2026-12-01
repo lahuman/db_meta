@@ -1,4 +1,4 @@
-"""Convert the Ministry of the Interior and Safety's November 2025 workbook."""
+"""Convert a Ministry of the Interior and Safety public standards workbook."""
 import argparse
 import gzip
 import hashlib
@@ -72,22 +72,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workbook", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--counts", type=int, nargs=3, metavar=("TERMS", "WORDS", "DOMAINS"),
+                        help="공고에 나온 현행 용어·단어·도메인 전체 건수")
     args = parser.parse_args()
     with args.workbook.open("rb") as source:
         checksum = hashlib.file_digest(source, "sha256").hexdigest()
     workbook = load_workbook(args.workbook, read_only=True, data_only=True)
     try:
+        term_count, word_count, domain_count = args.counts or (13159, 3280, 126)
         seed = {
             "workbook_sha256": checksum,
-            "terms": [term(row) for row in rows(workbook, "공통표준용어", 13159)],
-            "words": [word(row) for row in rows(workbook, "공통표준단어", 3280)],
-            "domains": [domain(row) for row in rows(workbook, "공통표준도메인", 126)],
+            "terms": [term(row) for row in rows(workbook, "공통표준용어", term_count)],
+            "words": [word(row) for row in rows(workbook, "공통표준단어", word_count)],
+            "domains": [domain(row) for row in rows(workbook, "공통표준도메인", domain_count)],
         }
+        if args.counts:
+            seed["counts"] = {"terms": term_count, "words": word_count, "domains": domain_count}
     finally:
         workbook.close()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     contents = (json.dumps(seed, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    args.output.write_bytes(gzip.compress(contents, mtime=0))
+    args.output.write_bytes(contents if args.output.suffix == ".json" else gzip.compress(contents, mtime=0))
     print(checksum)
 
 

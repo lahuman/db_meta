@@ -98,6 +98,15 @@ class TermWord(Base):
     word: Mapped[Word] = relationship(lazy="selectin")
 
 
+class LookupKey(Base):
+    __tablename__ = "lookup_keys"
+    kind: Mapped[str] = mapped_column(String(24), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    value: Mapped[str | None]
+    __table_args__ = (Index("ix_lookup_keys_record_id", "record_id"),)
+
+
 class Audit(Base):
     __tablename__ = "audit"
     id: Mapped[int] = mapped_column(primary_key=True)

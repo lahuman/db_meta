@@ -115,6 +115,8 @@ def test_web_api_crud_search_reference_and_concurrency(admin):
     payload.update(confirmation=staged["result"]["confirmation"], expected_revision=staged["dictionary_revision"])
     assert admin.post("/api/v1/changes", json=payload).status_code == 200
     assert admin.get("/api/v1/terms/" + term["id"]).json()["result"]["physical_name"] == "acnt_cd"
+    resolved = admin.post("/api/v1/resolve", json={"logical_names": ["ＡＣＮＴ＿ＣＤ", "계정식별코드", "acct_cd"]}).json()["result"]
+    assert [result["status"] for result in resolved] == ["EXACT_MATCH", "ALIAS_MATCH", "NOT_FOUND"]
     latest = admin.get("/api/v1/records/words/" + a["id"]).json()["result"]
     with ThreadPoolExecutor(max_workers=2) as executor:
         outcomes = list(executor.map(lambda definition: edit(admin, "words", {**a_data, "definition": definition, "abbreviation": "acnt"}, latest).status_code,
@@ -135,6 +137,10 @@ def test_resolution_statuses_and_postgres_comparison(admin):
     assert missing["mapping_status"] == "UNSUPPORTED_MAPPING" and not missing["ready_for_generation"]
     col = {"logical_name": "주문금액", "physical_name": "ord_amt", "physical_type": "decimal(15, 2)"}
     assert admin.post("/api/v1/validate", json={"columns": [col]}).json()["result"]["status"] == "PASS"
+    structured = {**col, "physical_type": "numeric", "precision": 15, "scale": 2}
+    assert admin.post("/api/v1/validate", json={"columns": [structured]}).json()["result"]["status"] == "PASS"
+    physical_only = {key: value for key, value in structured.items() if key != "logical_name"}
+    assert admin.post("/api/v1/validate", json={"columns": [physical_only]}).json()["result"]["status"] == "PASS"
     violations = admin.post("/api/v1/validate", json={"columns": [{**col, "physical_name": "amount", "physical_type": "numeric(16,2)"}]}).json()["result"]
     assert {issue["rule_code"] for issue in violations["violations"]} == {"PHYSICAL_NAME_MISMATCH", "TYPE_MISMATCH"}
     assert admin.post("/api/v1/validate", json={"columns": [col], "target_dbms": "oracle"}).json()["result"]["status"] == "INCOMPLETE"
@@ -233,6 +239,124 @@ def test_real_mcp_sdk_and_revision(admin, url):
     anyio.run(exercise)
 
 
+def test_public_timestamp_precision_round_trips_through_mcp(admin, url):
+    import gzip
+
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    from dictionary.public_seed import DATA_PATH, SOURCE
+
+    with gzip.open(DATA_PATH, "rt", encoding="utf-8") as file:
+        public = json.load(file)
+    domain_data = next(row for row in public["domains"] if row["name"] == "연월일시분초D")
+    domain = insert(admin, "domains", domain_data | {"source": SOURCE, "status": "ACTIVE"})
+    entry = insert(admin, "words", word("정밀도검증시각", "ptstamp"))
+    term = insert(admin, "terms", {
+        "name": entry["name"], "definition": entry["definition"], "physical_name": entry["abbreviation"],
+        "word_ids": [entry["id"]], "domain_id": domain["id"], "status": "ACTIVE",
+    })
+    token = admin.post("/api/v1/tokens", json={"label": "Public timestamp SDK"}).json()["token"]
+
+    async def exercise():
+        async with httpx.AsyncClient(headers={"authorization": "Bearer " + token}) as client:
+            async with streamable_http_client(url + "/mcp", http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    lookup = await session.call_tool("get_domain", {"domain_id": domain["id"]})
+                    assert not lookup.isError, lookup.content
+                    info = lookup.structuredContent
+                    assert info["result"]["physical_type"] == "timestamp(0) without time zone"
+                    assert info["result"]["precision"] == 0
+                    column = {"term_id": term["id"], "physical_name": term["physical_name"],
+                              **{key: info["result"][key] for key in ("physical_type", "length", "precision", "scale")}}
+                    payload = {"expected_revision": info["dictionary_revision"], "columns": [column]}
+                    validated = await session.call_tool("validate_schema", payload)
+                    assert not validated.isError, validated.content
+                    assert validated.structuredContent["dictionary_revision"] == info["dictionary_revision"]
+                    assert validated.structuredContent["result"]["status"] == "PASS"
+
+                    zoned = {**column, "physical_type": "timestamptz"}
+                    mismatch = await session.call_tool("validate_schema", {**payload, "columns": [zoned]})
+                    assert not mismatch.isError, mismatch.content
+                    assert mismatch.structuredContent["result"]["violations"][0]["rule_code"] == "TYPE_MISMATCH"
+
+                    invalid = {**column, "physical_type": "decimal"}
+                    rejected = await session.call_tool("validate_schema", {**payload, "columns": [invalid]})
+                    assert rejected.isError
+                    assert json.loads(rejected.content[0].text)["code"] == "INVALID_INPUT"
+    anyio.run(exercise)
+
+
+def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
+    import gzip
+    from pathlib import Path
+
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from sqlalchemy import select
+
+    from dictionary.models import Session, Word
+    from dictionary.public_seed import DATA_PATH, SOURCE
+
+    with gzip.open(DATA_PATH, "rt", encoding="utf-8") as file:
+        public = json.load(file)
+    provenance = {"source": SOURCE, "status": "ACTIVE"}
+    words = {row["abbreviation"]: row for row in public["words"]}
+    domains = {row["name"]: row for row in public["domains"]}
+    terms = {row["name"]: row for row in public["terms"]}
+    word_ids = {}
+    for name in ("API명", "API사용여부", "API설명"):
+        data = dict(terms[name])
+        domain = insert(admin, "domains", domains[data.pop("domain")] | provenance)
+        parts = data["physical_name"].split("_")
+        for abbr in parts:
+            if abbr not in word_ids:
+                with Session() as db:
+                    existing = db.scalar(select(Word.id).where(
+                        Word.abbreviation == abbr, Word.name == words[abbr]["name"], Word.status == "ACTIVE",
+                    ))
+                word_ids[abbr] = existing or insert(admin, "words", words[abbr] | provenance)["id"]
+        insert(admin, "terms", data | provenance | {"domain_id": domain["id"], "word_ids": [word_ids[abbr] for abbr in parts]})
+
+    ddl = (Path(__file__).resolve().parents[1] / "examples" / "api_registry_example.sql").read_text(encoding="utf-8")
+    columns = [
+        {"physical_name": "api_nm", "physical_type": "varchar(300)"},
+        {"physical_name": "api_use_yn", "physical_type": "char(1)"},
+        {"physical_name": "api_expln", "physical_type": "varchar(4000)"},
+    ]
+    token = admin.post("/api/v1/tokens", json={"label": "DDL SDK"}).json()["token"]
+
+    async def exercise():
+        async with httpx.AsyncClient(headers={"authorization": "Bearer " + token}) as client:
+            async with streamable_http_client(url + "/mcp", http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    policy = await session.call_tool("get_standard_policy")
+                    args = {"expected_revision": policy.structuredContent["dictionary_revision"]}
+                    table = {"name": "api_registry_example", "columns": columns}
+                    for submitted, equivalent, status in (
+                        (ddl, columns, "PASS"),
+                        (ddl.replace("varchar(300)", "varchar(301)"),
+                         [{**columns[0], "physical_type": "varchar(301)"}, *columns[1:]], "FAIL"),
+                    ):
+                        parsed = await session.call_tool("validate_schema", {**args, "ddl": submitted})
+                        structured = await session.call_tool("validate_schema", {**args, "tables": [{**table, "columns": equivalent}]})
+                        assert not parsed.isError and not structured.isError, (parsed.content, structured.content)
+                        assert parsed.structuredContent == structured.structuredContent
+                        assert parsed.structuredContent["result"]["status"] == status
+                    for invalid, code in (
+                        ("CREATE TABLE incomplete (", "INVALID_DDL"),
+                        (ddl + "\nSELECT 1;", "UNSUPPORTED_DDL"),
+                        ("CREATE TABLE copied (LIKE api_registry_example);", "UNSUPPORTED_DDL"),
+                        ("CREATE TABLE arrays (api_nm varchar(300)[]);", "UNSUPPORTED_DDL_TYPE"),
+                    ):
+                        error = await session.call_tool("validate_schema", {**args, "ddl": invalid})
+                        assert error.isError
+                        assert json.loads(error.content[0].text)["code"] == code
+    anyio.run(exercise)
+
+
 def test_database_persists_across_app_lifespans(admin, application):
     from dictionary.models import engine
 
@@ -258,3 +382,90 @@ def test_deprecated_and_stored_mapping_are_unresolved(admin):
     assert not any(row["ready_for_generation"] for row in results)
     col = {"term_id": previous["id"], "physical_name": "legacy", "physical_type": "boolean"}
     assert admin.post("/api/v1/validate", json={"columns": [col]}).json()["result"]["violations"][0]["rule_code"] == "INACTIVE_TERM"
+
+
+def test_public_release_preview_and_selected_approval(admin):
+    from dictionary.models import Audit, Session
+    from dictionary.public_seed import REASON, SOURCE
+
+    public = {"source": SOURCE, "status": "ACTIVE"}
+    initial = [word(name, abbr) for name, abbr in [
+        ("공공변경", "rchange"), ("공공충돌", "rconflict"), ("공공폐기", "rretire"),
+    ]]
+    words = [insert(admin, "words", row | public) for row in initial]
+    domain_data = {"name": "공공개정도메인", "definition": "개정판 테스트", "logical_type": "STRING"}
+    domain = insert(admin, "domains", domain_data | public)
+    term_data = {"name": "공공폐기", "definition": "폐기 대상 용어", "physical_name": "rretire"}
+    retired_term = insert(admin, "terms", term_data | public | {
+        "domain_id": domain["id"], "word_ids": [words[2]["id"]],
+    })
+    with Session.begin() as db:
+        for kind, rows in (("words", words), ("domains", [domain]), ("terms", [retired_term])):
+            db.add_all(Audit(revision=1, kind=kind, record_id=row["id"], actor="admin", reason=REASON, after=row)
+                       for row in rows)
+
+    assert edit(admin, "words", initial[1] | public | {"definition": "기관의 내부 편집"}, words[1]).status_code == 200
+    release = "MOIS_2026_01"
+    new_term = {"name": "공공신규", "definition": "새 공공 용어", "physical_name": "rnew", "domain": domain["name"]}
+    request = {"release": release, "snapshot": {
+        "workbook_sha256": "a" * 64, "counts": {"words": 3, "domains": 1, "terms": 1},
+        "words": [initial[0] | {"definition": "개정된 정의"}, initial[1] | {"definition": "공공 개정안"}, word("공공신규", "rnew")],
+        "domains": [domain_data], "terms": [new_term],
+    }}
+
+    def preview():
+        response = admin.post("/api/v1/public-releases/preview", json=request)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def approve(staged, *selected):
+        return admin.post("/api/v1/public-releases/apply", json=request | {
+            "expected_revision": staged["dictionary_revision"], "confirmation": staged["result"]["confirmation"],
+            "selected": selected, "reason": "개정판 승인 검증",
+        })
+
+    staged = preview()
+    plans = {(row["kind"], row["name"]): row for row in staged["result"]["changes"]}
+    assert {key: row["action"] for key, row in plans.items()} == {
+        ("words", "공공변경"): "UPDATE", ("words", "공공충돌"): "UPDATE",
+        ("words", "공공폐기"): "RETIRE", ("terms", "공공폐기"): "RETIRE",
+        ("words", "공공신규"): "ADD", ("terms", "공공신규"): "ADD",
+    }
+    conflict = plans["words", "공공충돌"]
+    assert conflict["conflict"] == "LOCAL_EDIT" and conflict["current"]["definition"] == "기관의 내부 편집"
+    assert plans["terms", "공공신규"]["requires"] == [["words", "공공신규"]]
+    assert plans["words", "공공폐기"]["affected_terms"] == ["공공폐기"]
+    assert approve(staged, ("words", "공공충돌")).json()["code"] == "RELEASE_SELECTION"
+    assert approve(staged, ("terms", "공공신규")).json()["code"] == "RELEASE_DEPENDENCY"
+    assert approve(staged, ("words", "공공폐기"), ("words", "공공변경")).json()["code"] == "ACTIVE_REFERENCE"
+    current = admin.get("/api/v1/records/words/" + words[0]["id"]).json()
+    assert current["dictionary_revision"] == staged["dictionary_revision"]
+    assert current["result"]["definition"] == initial[0]["definition"]
+
+    insert(admin, "words", word("개정사전동시수정", "rvconcur"))
+    assert approve(staged, ("words", "공공변경")).json()["code"] == "REVISION_MISMATCH"
+    staged = preview()
+    approved = approve(staged, ("words", "공공신규"), ("terms", "공공신규"), ("words", "공공폐기"), ("terms", "공공폐기"))
+    assert approved.status_code == 200, approved.text
+    outcome = approved.json()
+    rev = outcome["dictionary_revision"]
+    assert rev == staged["dictionary_revision"] + 1 and outcome["result"]["approved"] == 4
+    assert admin.get("/api/v1/terms/" + retired_term["id"]).json()["result"]["status"] == "DEPRECATED"
+    assert admin.post("/api/v1/resolve", json={"logical_names": ["공공신규"]}).json()["result"][0]["status"] == "EXACT_MATCH"
+
+    remaining = preview()["result"]["changes"]
+    assert {row["name"] for row in remaining} == {"공공변경", "공공충돌"}
+    history = admin.get("/api/v1/audit", params={"limit": 20}).json()["result"]
+    audits = [row for row in history if row["revision"] == rev and row["kind"] in {"words", "terms"}]
+    assert len(audits) == 4
+    assert {(row["before"]["status"] if row["before"] else None, row["after"]["status"]) for row in audits} == {
+        (None, "ACTIVE"), ("ACTIVE", "DEPRECATED"),
+    }
+    assert all(row["after"]["source"] == release and row["actor"] == "admin" for row in audits)
+    assert len([row for row in history if row["revision"] == rev and row["kind"] == "public_release"]) == 4
+    updated = approve(preview(), ("words", "공공변경"))
+    assert updated.status_code == 200, updated.text
+    current = admin.get("/api/v1/records/words/" + words[0]["id"]).json()["result"]
+    assert current["definition"] == "개정된 정의"
+    changed_file = request | {"snapshot": request["snapshot"] | {"workbook_sha256": "b" * 64}}
+    assert admin.post("/api/v1/public-releases/preview", json=changed_file).json()["code"] == "RELEASE_CHECKSUM_MISMATCH"
