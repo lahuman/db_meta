@@ -1,0 +1,401 @@
+import csv
+import hashlib
+import io
+import json
+import re
+import unicodedata
+from contextlib import contextmanager
+from functools import lru_cache
+from uuid import uuid4
+
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from dictionary.models import Audit, Domain, Mapping, Policy, Session, Term, TermWord, Word
+from dictionary.rules import INPUTS, RuleError, compose, identifier_issue, normalize, pg_type, validate_domain
+
+
+MODELS = {"words": Word, "terms": Term, "domains": Domain}
+
+
+@contextmanager
+def dictionary(write=False, expected_revision=None):
+    try:
+        with Session.begin() as db:
+            if db.bind.dialect.name == "sqlite":
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+            statement = select(Policy).where(Policy.id == 1).with_for_update(read=not write)
+            policy = db.scalar(statement)
+            if expected_revision is not None and expected_revision != policy.revision:
+                raise RuleError("REVISION_MISMATCH", "현재 revision의 사전을 다시 조회하세요.", {"dictionary_revision": policy.revision}, 409)
+            yield db, policy
+    except IntegrityError as error:
+        raise RuleError("CONSTRAINT_CONFLICT", "중복 이름, 약어, 물리명 또는 참조를 확인하세요.", status=409) from error
+
+
+def envelope(policy, result):
+    return {"schema_version": "1.0", "dictionary_revision": policy.revision, "result": result, "warnings": []}
+
+
+def snapshot(record):
+    values = {field.name: getattr(record, field.name) for field in record.__table__.columns}
+    if isinstance(record, Word):
+        values["korean_name"] = record.name
+    if isinstance(record, Term):
+        values.update(logical_name=record.name, word_ids=[link.word_id for link in record.words])
+    if isinstance(record, Domain):
+        values["mappings"] = [
+            {field.name: getattr(row, field.name) for field in row.__table__.columns if field.name != "domain_id"}
+            for row in sorted(record.mappings, key=lambda row: row.dbms)
+        ]
+    return values
+
+
+def record(db, kind, key):
+    row = db.get(MODELS[kind], key)
+    if row is None:
+        raise RuleError("NOT_FOUND", "항목을 찾을 수 없습니다.", {"id": key}, 404)
+    return row
+
+
+def apply_record(db, kind, key, version, data, actor):
+    data = INPUTS[kind].model_validate(data)
+    values = data.model_dump()
+    values["name"] = unicodedata.normalize("NFC", data.name)
+    before = None
+    if key:
+        row = record(db, kind, key)
+        if row.record_version != version:
+            raise RuleError("VERSION_CONFLICT", "항목을 다시 열어 최신 버전을 확인하세요.", snapshot(row), 409)
+        before = snapshot(row)
+        row.record_version += 1
+    else:
+        row = MODELS[kind](id=str(uuid4()), created_by=actor, record_version=1)
+    if kind == "domains":
+        validate_domain(data)
+        rows = {mapping.dbms: mapping for mapping in row.mappings}
+        row.mappings = [rows.get(mapping["dbms"]) or Mapping(dbms=mapping["dbms"]) for mapping in values["mappings"]]
+        for mapping, inputs in zip(row.mappings, values.pop("mappings"), strict=True):
+            for name, value in inputs.items():
+                setattr(mapping, name, value)
+    if kind == "terms":
+        record(db, "domains", data.domain_id)
+        if data.replacement_term_id:
+            record(db, "terms", data.replacement_term_id)
+        links = {link.position: link for link in row.words}
+        row.words = [links.get(i) or TermWord(position=i) for i in range(1, len(data.word_ids) + 1)]
+        for link, word_id in zip(row.words, values.pop("word_ids"), strict=True):
+            link.word = record(db, "words", word_id)
+            link.word_id = word_id
+    for name, value in values.items():
+        setattr(row, name, value)
+    row.updated_by = actor
+    db.add(row)
+    db.flush()
+    if kind == "terms":
+        db.expire(row, ["domain"])
+    return row, before
+
+
+def check_terms(db, naming):
+    for term in db.scalars(select(Term)):
+        if term.replacement_term_id:
+            replacement = record(db, "terms", term.replacement_term_id)
+            if term.status != "DEPRECATED" or replacement.status != "ACTIVE":
+                raise RuleError("INVALID_REPLACEMENT", "사용 중지 용어는 활성 용어로만 대체할 수 있습니다.", {"term_id": term.id})
+        if term.status != "ACTIVE":
+            continue
+        words = [link.word for link in term.words]
+        detail = {"term_id": term.id, "logical_name": term.name}
+        if term.domain.status != "ACTIVE" or any(word.status != "ACTIVE" for word in words):
+            raise RuleError("ACTIVE_REFERENCE", "참조 중인 용어를 함께 수정하거나 사용 중지하세요.", detail, 409)
+        expected = compose(words, naming)
+        if normalize(term.name).replace(" ", "") != normalize("".join(word.name for word in words)).replace(" ", ""):
+            raise RuleError("WORD_ORDER", "논리명과 단어 구성 순서를 맞추세요.", detail)
+        if term.physical_name != expected or identifier_issue(expected, naming, naming == "upper"):
+            raise RuleError("PHYSICAL_NAME", "단어 조합 및 식별자 정책에 맞는 물리명을 입력하세요.", {**detail, "expected": expected})
+
+
+def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None, naming=None, require_confirmation=False):
+    if not reason.strip():
+        raise RuleError("REASON_REQUIRED", "변경 사유를 입력하세요.")
+    signature = hashlib.sha256(json.dumps([policy.revision, changes, naming, reason], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    audit = []
+    impacts = set()
+    for change in changes:
+        kind, key = change["kind"], change.get("id")
+        row, before = apply_record(db, kind, key, change.get("record_version"), change["data"], actor)
+        after = snapshot(row)
+        audit.append((kind, row.id, before, after))
+        fields = {
+            "words": ("name", "abbreviation", "status"),
+            "domains": ("mappings", "status", "logical_type", "length", "length_unit", "precision", "scale", "allowed_values", "format_description"),
+            "terms": ("name", "physical_name", "word_ids", "domain_id", "status", "replacement_term_id"),
+        }[kind]
+        if before and any(before[field] != after[field] for field in fields):
+            if kind == "words":
+                impacts.update(db.scalars(select(TermWord.term_id).where(TermWord.word_id == key)))
+            if kind == "domains":
+                impacts.update(db.scalars(select(Term.id).where(Term.domain_id == key)))
+            if kind == "terms":
+                impacts.add(key)
+    if naming is not None and naming != policy.naming:
+        impacts.update(db.scalars(select(Term.id)))
+        audit.append(("policy", "1", {"naming": policy.naming}, {"naming": naming}))
+        policy.naming = naming
+    if not audit:
+        raise RuleError("NO_CHANGES", "반영할 변경이 없습니다.")
+    try:
+        check_terms(db, policy.naming)
+    except RuleError as error:
+        if impacts:
+            error.details = {**(error.details or {}), "affected_terms": [
+                {"id": key, "name": db.get(Term, key).name} for key in sorted(impacts)
+            ]}
+        raise
+    revision = policy.revision + 1
+    if preview:
+        return {"confirmation": signature, "changes": [{"kind": kind, "before": before, "after": after}
+                 for kind, _, before, after in audit], "affected_terms": [snapshot(db.get(Term, key)) for key in sorted(impacts)]}
+    if (impacts or naming is not None or require_confirmation) and confirmation != signature:
+        raise RuleError("CONFIRMATION_REQUIRED", "최신 변경 미리보기와 영향 범위를 확인한 후 반영하세요.", status=409)
+    policy.revision = revision
+    db.add_all(Audit(revision=revision, kind=kind, record_id=key, actor=actor, reason=reason, before=before, after=after)
+               for kind, key, before, after in audit)
+    return {"records": [after for _, _, _, after in audit], "affected_term_ids": sorted(impacts)}
+
+
+def search(db, kind, q, status, page, page_size, sort, descending):
+    needle = normalize(q)
+    rows = []
+    alias_targets = []
+    for group in ([kind] if kind else MODELS):
+        model = MODELS[group]
+        columns = model.__table__.columns
+        names = [key for key in ("name", "english_name", "physical_name", "abbreviation") if key in columns]
+        fields = list(dict.fromkeys(["id", *names, *(key for key in ("synonyms", sort) if key in columns)]))
+        statement = select(*(columns[key] for key in fields))
+        if group == "terms" and sort == "postgresql_type":
+            statement = statement.add_columns(Mapping.physical_type.label("postgresql_type")).outerjoin(
+                Mapping, (Mapping.domain_id == Term.domain_id) & (Mapping.dbms == "postgresql"))
+        if status:
+            statement = statement.where(model.status == status)
+        for row in db.execute(statement).mappings():
+            direct = not needle or any(needle in normalize(row[key]) for key in names)
+            aliases = [(value, normalize(value)) for value in row.get("synonyms", [])] if needle else []
+            alias = [value for value, normalized in aliases if needle in normalized]
+            if any(needle == normalized for _, normalized in aliases):
+                alias_targets.append(row["id"])
+            if direct or alias:
+                rows.append((row["name"], group, row["id"], row.get(sort), alias, direct))
+    rows.sort(key=lambda row: row[:3])
+    if sort != "name" or descending:
+        rows.sort(key=lambda row: normalize(str(row[3] or "")), reverse=descending)
+    start, end = (page - 1) * page_size, page * page_size
+    window = rows[start:end]
+    records = {}
+    for group, model in MODELS.items():
+        ids = [row[2] for row in window if row[1] == group]
+        if ids:
+            records.update({(group, row.id): row for row in db.scalars(select(model).where(model.id.in_(ids)))})
+    items = []
+    for _, group, key, _, alias, direct in window:
+        row = records[group, key]
+        item = {"kind": group, **snapshot(row), "matched_synonyms": alias, "matched_by": "STANDARD" if direct else "ALIAS"}
+        if group == "terms":
+            item["postgresql_type"] = mapping_for(row.domain, "postgresql").get("physical_type")
+        items.append(item)
+    return {"items": items, "page": page, "page_size": page_size, "total": len(rows), "next_page": page + 1 if end < len(rows) else None,
+            "alias_status": "AMBIGUOUS" if len(alias_targets) > 1 else None, "alias_targets": alias_targets}
+
+
+def mapping_for(domain, target):
+    mapping = next((row for row in domain.mappings if row.dbms == target), None)
+    result = {"target_dbms": target, "mapping_status": "UNSUPPORTED_MAPPING"}
+    if mapping is None:
+        return result
+    result.update({field.name: getattr(mapping, field.name) for field in mapping.__table__.columns if field.name != "domain_id"})
+    if target != "postgresql":
+        result["mapping_status"] = "STORED_ONLY"
+    elif mapping.verification == "CONDITIONAL" or (mapping.verification == "VERIFIED" and mapping.conditions):
+        result["mapping_status"] = "CONDITIONS_REQUIRED"
+    elif mapping.verification == "VERIFIED":
+        result["mapping_status"] = "SUPPORTED"
+        actual = pg_type(mapping.physical_type, mapping.length, mapping.precision, mapping.scale)
+        if actual[0] in {"varchar", "char"}:
+            result["length"] = actual[1]
+        elif actual[0] == "numeric" and len(actual) == 3:
+            result["precision"], result["scale"] = actual[1:]
+        elif actual[0] in {"timestamp", "timestamptz"}:
+            result["precision"] = actual[1]
+    return result
+
+
+def term_detail(row, target):
+    mapping = mapping_for(row.domain, target)
+    replacement = {"term_id": row.replacement_term_id} if row.replacement_term_id else None
+    return {**snapshot(row), "term_id": row.id, "logical_name": row.name,
+            "words": [{"word_id": link.word_id, "position": link.position, **snapshot(link.word)} for link in row.words],
+            "domain": snapshot(row.domain), "replacement": replacement, **mapping,
+            "ready_for_generation": row.status == "ACTIVE" and mapping["mapping_status"] == "SUPPORTED"}
+
+
+def resolve(db, policy, names, target):
+    terms = list(db.scalars(select(Term).order_by(Term.name, Term.id)))
+    words = list(db.scalars(select(Word).where(Word.status == "ACTIVE").order_by(Word.name, Word.id)))
+    results = []
+    for name in names:
+        needle = normalize(name)
+        compact = needle.replace(" ", "")
+        found = [term for term in terms if term.status == "ACTIVE" and needle in {normalize(term.name), normalize(term.physical_name)}]
+        status = "EXACT_MATCH"
+        if not found:
+            found = [term for term in terms if term.status == "ACTIVE" and any(needle == normalize(alias) for alias in term.synonyms)]
+            status = "ALIAS_MATCH"
+        if not found:
+            found = [term for term in terms if term.status == "DEPRECATED" and any(needle == normalize(value) for value in [term.name, term.physical_name, *term.synonyms])]
+            status = "DEPRECATED"
+        if found:
+            if len(found) == 1:
+                detail = term_detail(found[0], target)
+                results.append({"input": name, "status": status, "reason": status, "term": detail,
+                                "ready_for_generation": detail["ready_for_generation"], "mapping_status": detail["mapping_status"]})
+            else:
+                results.append({"input": name, "status": "AMBIGUOUS", "reason": status, "terms": [term_detail(term, target) for term in found],
+                                "ready_for_generation": False, "mapping_status": "NOT_APPLICABLE"})
+            continue
+        segments = [(normalize(word.name).replace(" ", ""), word) for word in words]
+        forbidden = [(normalize(alias).replace(" ", ""), word, guidance) for word in words for alias, guidance in word.forbidden_aliases.items() if normalize(alias)]
+        blocked = [{"alias": alias, "word_id": word.id, "replacement": word.name, "guidance": guidance}
+                   for alias, word, guidance in forbidden if alias in compact]
+        reached = {0}
+
+        @lru_cache(maxsize=None)
+        def split(pos):
+            reached.add(pos)
+            if pos == len(compact):
+                return [()]
+            matches = []
+            for prefix, word in segments:
+                if compact.startswith(prefix, pos):
+                    for tail in split(pos + len(prefix)):
+                        matches.append((word, *tail))
+                        if len(matches) == 20:
+                            return matches
+            return matches
+
+        paths = split(0) if compact else []
+        candidates = []
+        for path in paths:
+            physical = compose(path, policy.naming)
+            choices = sorted({(term.domain_id, term.domain.name) for term in terms if term.status == "ACTIVE" and term.words and term.words[-1].word_id == path[-1].id})
+            candidates.append({
+                "physical_name": physical, "word_ids": [word.id for word in path],
+                "words": [snapshot(word) for word in path],
+                "identifier_issue": identifier_issue(physical, policy.naming, policy.naming == "upper") if target == "postgresql" else None,
+                "domain_options": [{"domain_id": key, "name": label, "reason": "SAME_FINAL_WORD_IN_ACTIVE_TERM"} for key, label in choices],
+            })
+        results.append({"input": name, "status": "AMBIGUOUS" if len(paths) > 1 else "CANDIDATE" if paths else "NOT_FOUND",
+                        "reason": "FORBIDDEN_ALIAS" if blocked else "WORD_DECOMPOSITION" if paths else "UNREGISTERED_SEGMENT",
+                        "candidates": candidates, "unmatched": compact[max(reached):] if not paths else "",
+                        "forbidden_aliases": blocked, "allowed": not blocked, "ready_for_generation": False, "mapping_status": "NOT_APPLICABLE"})
+    return results
+
+
+def validate(db, policy, columns, target):
+    issues, applied = [], []
+    seen = set()
+    terms = list(db.scalars(select(Term)))
+    for col in columns:
+        def issue(code, expected, actual, guidance, incomplete=False):
+            issues.append({"rule_code": code, "table": col.table, "column": col.physical_name, "expected": expected,
+                           "actual": actual, "guidance": guidance, "severity": "INCOMPLETE" if incomplete else "FAIL"})
+
+        effective = col.physical_name if col.quoted else col.physical_name.lower()
+        if target == "postgresql":
+            duplicate = (col.table, effective)
+            if duplicate in seen:
+                issue("DUPLICATE_COLUMN", "고유 컬럼명", effective, "중복 컬럼 정의를 제거하세요.")
+            seen.add(duplicate)
+            violation = identifier_issue(col.physical_name, policy.naming, col.quoted)
+            if violation:
+                issue(violation, policy.naming, col.physical_name, "식별자 규칙과 인용 여부를 확인하세요.")
+        term = next((row for row in terms if row.id == col.term_id), None) if col.term_id else next(
+            (row for row in terms if (normalize(row.name) == normalize(col.logical_name) if col.logical_name else row.physical_name == col.physical_name)), None)
+        if term is None:
+            issue("UNKNOWN_TERM_ID" if col.term_id else "UNREGISTERED_TERM", "활성 등록 용어", col.term_id or col.logical_name or col.physical_name, "용어를 조회하고 term_id를 지정하세요.", not col.term_id)
+            continue
+        if term.status != "ACTIVE":
+            issue("INACTIVE_TERM", term.replacement_term_id or "ACTIVE", term.status, "활성 대체 용어를 확인하세요.")
+            continue
+        if col.logical_name and normalize(col.logical_name) != normalize(term.name):
+            issue("LOGICAL_NAME_MISMATCH", term.name, col.logical_name, "정식 논리명을 사용하세요.")
+        if col.physical_name != term.physical_name:
+            issue("PHYSICAL_NAME_MISMATCH", term.physical_name, col.physical_name, "등록 물리명을 사용하세요.")
+        mapping = mapping_for(term.domain, target)
+        if mapping["mapping_status"] != "SUPPORTED":
+            issue(mapping["mapping_status"], "SUPPORTED", target, "검증된 DBMS 매핑과 적용 조건을 확인하세요.", True)
+            continue
+        expected = pg_type(mapping["physical_type"], mapping["length"], mapping["precision"], mapping["scale"])
+        actual = pg_type(col.physical_type, col.length, col.precision, col.scale)
+        if actual != expected:
+            issue("TYPE_MISMATCH", expected, col.model_dump(include={"physical_type", "length", "precision", "scale"}), "등록된 타입과 길이·정밀도·스케일을 적용하세요.")
+        applied.append({"term_id": term.id, "domain_id": term.domain_id, "physical_name": term.physical_name, "physical_type": mapping["physical_type"]})
+    return {"status": "FAIL" if any(item["severity"] == "FAIL" for item in issues) else "INCOMPLETE" if issues else "PASS",
+            "violations": issues, "applied": applied, "scope": "제출된 구조화 컬럼 정의. 실제 데이터, SQL 문법과 제약 생성 여부는 검사 범위 밖입니다."}
+
+
+def export_csv(db, kind, template=False):
+    output = io.StringIO()
+    fields = list(INPUTS[kind].model_fields)
+    writer = csv.DictWriter(output, fieldnames=["id", "record_version", *fields])
+    writer.writeheader()
+    if not template:
+        for row in db.scalars(select(MODELS[kind]).order_by(MODELS[kind].name)):
+            data = snapshot(row)
+            encoded = {}
+            for field in writer.fieldnames:
+                value = data[field]
+                if isinstance(value, (list, dict, bool)):
+                    value = json.dumps(value, ensure_ascii=False)
+                elif isinstance(value, str) and (value.startswith("'") or value.lstrip().startswith(("=", "+", "-", "@"))):
+                    value = "'" + value
+                encoded[field] = value
+            writer.writerow(encoded)
+    return output.getvalue()
+
+
+def csv_changes(kind, content):
+    fields = INPUTS[kind].model_fields
+    reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff")), strict=True)
+    if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames) or not set(reader.fieldnames) <= {"id", "record_version", *fields}:
+        raise RuleError("CSV_HEADER", "템플릿의 열 이름을 사용하세요.")
+    changes, errors, seen = [], [], set()
+    for row in reader:
+        line = reader.line_num
+        try:
+            if None in row or None in row.values() or len(changes) + len(errors) >= 500:
+                raise ValueError("열 개수와 최대 500행 제한을 확인하세요.")
+            data = {key: json.loads(value) if key in {"synonyms", "forbidden_aliases", "is_type_word", "allowed_values", "mappings", "word_ids"}
+                    else value[1:] if value.startswith("'") and (value[1:].startswith("'") or value[1:].lstrip().startswith(("=", "+", "-", "@"))) else value
+                    for key, value in row.items() if key in fields and value != ""}
+            data = INPUTS[kind].model_validate(data).model_dump()
+            key = row.get("id") or None
+            version = int(row["record_version"]) if row.get("record_version") else None
+            if bool(key) != bool(version and version > 0):
+                raise ValueError("수정 행에는 id와 양의 record_version을 함께 입력하세요.")
+            identities = {("id", key)} if key else set()
+            if kind != "words" or data["status"] == "ACTIVE":
+                identities.add(("name", unicodedata.normalize("NFC", data["name"])))
+            if kind == "terms":
+                identities.add(("physical_name", data["physical_name"].lower()))
+            if kind == "words" and data["status"] == "ACTIVE":
+                identities.add(("abbreviation", data["abbreviation"].lower()))
+            if identities & seen:
+                raise ValueError("CSV에 중복 ID, 이름, 약어 또는 물리명이 있습니다.")
+            seen.update(identities)
+            changes.append({"kind": kind, "id": key, "record_version": version, "data": data, "line": line})
+        except (ValueError, ValidationError) as error:
+            errors.append({"line": line, "message": str(error)})
+    return changes, errors

@@ -1,0 +1,12 @@
+.env
+.venv
+.deps
+.tmp
+.npm-cache
+.pytest_cache
+.git
+**/__pycache__
+*.db*
+*.dump
+web/node_modules
+web/dist

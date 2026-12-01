@@ -1,0 +1,2 @@
+id,record_version,name,definition,status,source,logical_type,length,length_unit,precision,scale,allowed_values,format_description,mappings
+,,코드문자12,최대 12자 코드,ACTIVE,INTERNAL,STRING,12,CHAR,,,[],,"[{""dbms"":""postgresql"",""verified_version"":""17"",""physical_type"":""varchar(12)"",""length"":12,""verification"":""VERIFIED""}]"

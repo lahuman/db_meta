@@ -1,0 +1,495 @@
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { createRoot } from "react-dom/client"
+import { flexRender, getCoreRowModel, useReactTable, type ColumnDef, type SortingState } from "@tanstack/react-table"
+import { ArrowDownUp, BookOpen, ChevronLeft, ChevronRight, CircleHelp, Copy, Database, Download, History, Layers3, LogOut, Plus, Search, Settings, Terminal, Upload } from "lucide-react"
+import { Badge } from "@astryxdesign/core/Badge"
+import { Button } from "@astryxdesign/core/Button"
+import { Theme } from "@astryxdesign/core/theme"
+import { neutralTheme } from "@astryxdesign/theme-neutral/built"
+import "@astryxdesign/core/reset.css"
+import "@astryxdesign/core/astryx.css"
+import "@astryxdesign/theme-neutral/theme.css"
+import "@astryxdesign/theme-neutral/fonts.css"
+import "./style.css"
+import { Label } from "./components/ui/label"
+
+type Kind = "terms" | "words" | "domains"
+type Item = {
+  id: string; kind?: Kind; name: string; definition: string; status: string; source: string;
+  record_version: number; physical_name?: string; abbreviation?: string; english_name?: string;
+  postgresql_type?: string; logical_type?: string; domain_id?: string; word_ids?: string[];
+  synonyms?: string[]; matched_synonyms?: string[]; matched_by?: string; usage_notes?: string;
+  referenced_terms?: Item[]; [key: string]: unknown
+}
+type Envelope<T> = { dictionary_revision: number; result: T }
+type Page = { items: Item[]; total: number; next_page: number | null; alias_status: string | null }
+type Session = { username: string; role: "ADMIN" | "VIEWER"; mcp_url: string }
+type Token = { id: string; label: string; revoked: boolean; expires_at: number }
+type Preview = { confirmation?: string; errors?: { line: number; message: string }[]; changes?: unknown; affected_terms?: unknown }
+type JsonObject = Record<string, unknown>
+
+const kinds: Record<Kind, string> = { terms: "표준용어", words: "표준단어", domains: "표준도메인" }
+const kindIcons = { terms: BookOpen, words: Layers3, domains: Database }
+const sourceNames: Record<string, string> = { MOIS_2025_11: "행정안전부", INTERNAL: "내부 표준", DEMO: "데모" }
+const states: Record<string, string> = { ACTIVE: "사용 중", DRAFT: "초안", DEPRECATED: "사용 중지" }
+const nav = [
+  ["search", "통합검색", Search], ["terms", kinds.terms, BookOpen], ["words", kinds.words, Layers3],
+  ["domains", kinds.domains, Database], ["resolve", "용어 찾기", CircleHelp],
+  ["csv", "가져오기와 내보내기", Upload], ["agent", "에이전트 연결", Terminal], ["settings", "설정과 변경 이력", Settings],
+] as const
+type Screen = typeof nav[number][0]
+
+async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const response = await fetch("/api/v1" + path, {
+    method, headers: { "Content-Type": "application/json", "X-Standards-Request": "1" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    const details = data.details ?? data.detail
+    const message = typeof details === "string" ? details : data.message ?? "필드 값을 확인하세요."
+    throw new Error(message + (details && typeof details !== "string" ? "\n" + JSON.stringify(details, null, 2) : ""))
+  }
+  return data as T
+}
+
+function Json({ value }: { value: unknown }) { return <pre>{JSON.stringify(value, null, 2)}</pre> }
+function Field({ name, label, children }: { name: string; label: string; children: ReactNode }) {
+  return <div className="field"><Label htmlFor={name}>{label}</Label>{children}</div>
+}
+function Status({ value }: { value: string }) {
+  return <Badge variant={value === "ACTIVE" ? "success" : value === "DRAFT" ? "warning" : "neutral"} label={states[value] ?? value} />
+}
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const [status, setStatus] = useState("")
+  return <button className="icon-copy" type="button" title={label} aria-label={label} onClick={() => {
+    navigator.clipboard.writeText(value).then(() => setStatus("복사됨"), () => setStatus("복사 실패"))
+  }}><Copy size={14} /><span role="status">{status}</span></button>
+}
+
+function Login({ onLogin }: { onLogin: () => void }) {
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError("")
+    setBusy(true)
+    try { await api("/login", "POST", Object.fromEntries(new FormData(event.currentTarget))); onLogin() }
+    catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+  return <div className="login"><form className="panel login-panel" onSubmit={submit}>
+    <span className="logo"><Database size={20} /></span><h1>데이터 표준사전</h1>
+    <p className="muted">조직 계정으로 로그인하세요.</p>
+    <Field name="username" label="아이디"><input id="username" name="username" autoComplete="username" required /></Field>
+    <Field name="password" label="비밀번호"><input id="password" name="password" type="password" autoComplete="current-password" required /></Field>
+    {error && <div className="error" role="alert">{error}</div>}
+    <Button variant="primary" type="submit" width="100%" size="lg" isLoading={busy} label="로그인" />
+  </form></div>
+}
+
+async function all(kind: Kind) {
+  const items: Item[] = []
+  let page: number | null = 1
+  let revision: number | undefined
+  while (page !== null) {
+    const response: Envelope<Page> = await api("/search?" + new URLSearchParams({ kind, page: String(page), page_size: "100",
+      ...(revision === undefined ? {} : { expected_revision: String(revision) }) }))
+    items.push(...response.result.items)
+    page = response.result.next_page
+    revision = response.dictionary_revision
+  }
+  return items
+}
+
+function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; admin: boolean; revision: number; onRevision: (n: number) => void }) {
+  const [preferences, setPreferences] = useState<Record<string, { q: string; status: string; page: number; kind: Kind; sorting: SortingState }>>({})
+  const filters = preferences[screen] ?? { q: "", status: "", page: 1, kind: "terms", sorting: [] }
+  const { q, status, page, sorting } = filters
+  const kind = screen === "search" ? filters.kind : screen as Kind
+  const sorted = sorting[0]
+  const sort = sorted?.id === "physical" ? ({ words: "abbreviation", terms: "physical_name", domains: "logical_type" })[kind] : sorted?.id ?? "name"
+  const descending = sorted?.desc ?? false
+  const [items, setItems] = useState<Page>()
+  const [selection, setSelection] = useState<Item | "new">()
+  const [error, setError] = useState("")
+  const [loading, setLoading] = useState(true)
+  function filter(patch: Partial<typeof filters>) { setPreferences(value => ({ ...value, [screen]: { ...filters, ...patch } })) }
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true); setError("")
+    const params = new URLSearchParams({ kind, q, page: String(page), page_size: "15", sort, descending: String(descending) })
+    if (status) params.set("status", status)
+    api<Envelope<Page>>("/search?" + params).then(result => {
+      if (!cancelled) { setItems(result.result); onRevision(result.dictionary_revision) }
+    }).catch(err => { if (!cancelled) setError(String(err)) }).finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [kind, q, page, status, sort, descending, revision, onRevision])
+  useEffect(() => setSelection(undefined), [screen, kind])
+
+  async function open(row: Item) {
+    try { setSelection((await api<Envelope<Item>>("/records/" + kind + "/" + row.id)).result) }
+    catch (err) { setError(String(err)) }
+  }
+
+  const columns: ColumnDef<Item>[] = [
+    { accessorKey: "name", header: "표준명", cell: ({ row }) => <button className="link" onClick={() => void open(row.original)}>{row.original.name}</button> },
+    { id: "physical", accessorFn: row => row.physical_name ?? row.abbreviation ?? row.logical_type, header: kind === "words" ? "약어" : kind === "terms" ? "물리명" : "논리 자료형",
+      cell: ({ getValue }) => getValue() ? <span className="code-cell"><code>{String(getValue())}</code><CopyButton value={String(getValue())} label="물리명 또는 약어 복사" /></span> : "—" },
+    ...(kind === "terms" ? [{ accessorKey: "postgresql_type", header: "PostgreSQL 타입",
+      cell: ({ row }: { row: { original: Item } }) => row.original.postgresql_type ? <span className="code-cell"><code>{row.original.postgresql_type}</code><CopyButton value={row.original.postgresql_type} label="타입 복사" /></span> : "매핑 없음" }] : []),
+    { accessorKey: "definition", header: "정의", cell: ({ row }) => <>{row.original.definition}{!!row.original.matched_synonyms?.length && <small className="alias">동의어 일치 · {row.original.matched_synonyms.join(", ")}</small>}</> },
+    { accessorKey: "status", header: "상태", cell: ({ row }) => <Status value={row.original.status} /> },
+    { accessorKey: "source", header: "출처", cell: ({ row }) =>
+      <span className="source" title={row.original.source === "MOIS_2025_11" ? "공공데이터 공통표준 8차 · 2025.11" : undefined}>{sourceNames[row.original.source] ?? row.original.source}</span> },
+  ]
+  const table = useReactTable({ data: items?.items ?? [], columns, state: { sorting }, getCoreRowModel: getCoreRowModel(),
+    manualSorting: true, enableMultiSort: false, onSortingChange: update => filter({ page: 1, sorting: typeof update === "function" ? update(sorting) : update }) })
+
+  return <>
+    <div className="head dictionary-head"><div><h1>{screen === "search" ? "통합검색" : kinds[kind]}</h1>
+      <p>표준 명칭, 물리명과 PostgreSQL 데이터 타입을 찾아보세요.</p></div>
+      {admin && <Button variant="primary" size="lg" icon={<Plus size={17} />} label={kinds[kind] + " 등록"} onClick={() => setSelection("new")} />}
+    </div>
+    <section className="panel">
+      {screen === "search" && <div className="tabs" aria-label="사전 종류">{(Object.keys(kinds) as Kind[]).map(key => {
+        const Icon = kindIcons[key]
+        return <button key={key} aria-pressed={key === kind} className={key === kind ? "selected" : ""} onClick={() => filter({ kind: key, page: 1, sorting: [] })}><Icon size={16} />{kinds[key]}</button>
+      })}</div>}
+      <div className="toolbar"><div className="search"><Search size={17} /><input aria-label="검색어" placeholder="한글명, 영문명, 약어, 동의어 검색" value={q} onChange={event => filter({ q: event.target.value, page: 1 })} /></div>
+        <select aria-label="상태 필터" value={status} onChange={event => filter({ status: event.target.value, page: 1 })}><option value="">전체 상태</option>{Object.entries(states).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select>
+      </div>
+      {error && <div className="error" role="alert">{error}</div>}
+      {!loading && items?.alias_status === "AMBIGUOUS" && <p className="toolbar" role="status">이 동의어와 일치하는 표준이 여러 개입니다.</p>}
+      <div className="table-scroll"><table><thead>{table.getHeaderGroups().map(group => <tr key={group.id}>{group.headers.map(header =>
+        <th key={header.id} aria-sort={header.column.getIsSorted() === "asc" ? "ascending" : header.column.getIsSorted() === "desc" ? "descending" : "none"}><button onClick={header.column.getToggleSortingHandler()}>{flexRender(header.column.columnDef.header, header.getContext())}<ArrowDownUp size={12} /></button></th>)}</tr>)}</thead>
+        <tbody>{!loading && table.getRowModel().rows.map(row => <tr key={row.original.id}>{row.getVisibleCells().map(cell => <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>)}</tr>)}</tbody>
+      </table></div>
+      {(loading || !items?.items.length) && <p className="empty" role="status">{loading ? "불러오는 중…" : error ? "결과를 불러올 수 없습니다." : "검색 조건에 맞는 항목이 없습니다."}</p>}
+      <div className="pager"><span>총 <strong>{(items?.total ?? 0).toLocaleString("ko-KR")}</strong>건 · {page} 페이지</span><div><button aria-label="이전 페이지" disabled={page === 1} onClick={() => filter({ page: page - 1 })}><ChevronLeft size={16} /></button>
+        <button aria-label="다음 페이지" disabled={!items?.next_page} onClick={() => filter({ page: page + 1 })}><ChevronRight size={16} /></button></div></div>
+    </section>
+    {selection && <Editor key={selection === "new" ? "new" : selection.id} item={selection === "new" ? undefined : selection} kind={kind} admin={admin} close={() => setSelection(undefined)} onRevision={onRevision} />}
+  </>
+}
+
+const extras: Record<Kind, string[]> = {
+  words: ["english_name", "abbreviation", "synonyms", "forbidden_aliases", "is_type_word"],
+  terms: ["physical_name", "word_ids", "domain_id", "synonyms", "usage_notes", "replacement_term_id"],
+  domains: ["logical_type", "length", "length_unit", "precision", "scale", "allowed_values", "format_description", "mappings"],
+}
+const mappingTypes = ["STRING", "INTEGER", "DECIMAL", "BOOLEAN", "DATE", "LOCAL_DATETIME", "INSTANT"]
+
+function Editor({ item, kind, admin, close, onRevision }: { item?: Item; kind: Kind; admin: boolean; close: () => void; onRevision: (n: number) => void }) {
+  const section = useRef<HTMLElement>(null)
+  const [editing, setEditing] = useState(!item)
+  const [data, setData] = useState<JsonObject>(() => item ? Object.fromEntries(["name", "definition", "status", "source", ...extras[kind]].map(key => [key, item[key]])) :
+    { name: "", definition: "", status: "DRAFT", source: "INTERNAL", ...(kind === "terms" ? { word_ids: [] } : kind === "domains" ? { logical_type: "STRING", mappings: [] } : {}) })
+  const [words, setWords] = useState<Item[]>([])
+  const [domains, setDomains] = useState<Item[]>([])
+  const [policy, setPolicy] = useState("lower")
+  const [selectedWord, setSelectedWord] = useState("")
+  const [reason, setReason] = useState("")
+  const [error, setError] = useState("")
+  const [staged, setStaged] = useState<Envelope<Preview>>()
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { section.current?.scrollIntoView({ block: "start" }) }, [])
+  useEffect(() => {
+    if (kind !== "terms" || !editing) return
+    Promise.all([all("words"), all("domains"), api<Envelope<{ naming: string }>>("/policy")]).then(([wordRows, domainRows, p]) => {
+      setWords(wordRows); setDomains(domainRows); setPolicy(p.result.naming)
+    }).catch(e => setError(String(e)))
+  }, [kind, editing])
+  function set(name: string, value: unknown) { setData(current => ({ ...current, [name]: value })); setStaged(undefined) }
+  const ids = data.word_ids as string[] ?? []
+  const physical = ids.map(id => words.find(word => word.id === id)?.abbreviation ?? "").join("_")
+  const suggested = policy === "upper" ? physical.toUpperCase() : physical
+  const text = (name: string, label: string, type = "text") => <Field name={name} label={label}><input id={name} type={type}
+    value={String(data[name] ?? "")} onChange={event => set(name, type === "number" ? event.target.value ? Number(event.target.value) : null : event.target.value)} /></Field>
+  const select = (name: string, label: string, choices: Record<string, string>) => <Field name={name} label={label}><select id={name} value={String(data[name] ?? "")} onChange={event => set(name, event.target.value || null)}>{Object.entries(choices).map(([key, value]) => <option value={key} key={key}>{value}</option>)}</select></Field>
+  function lines(name: string, label: string) {
+    return <Field name={name} label={label}><textarea id={name} defaultValue={(data[name] as string[] | undefined)?.join("\n") ?? ""}
+      onChange={event => set(name, event.target.value.split("\n").map(line => line.trim()).filter(Boolean))} /></Field>
+  }
+  const jsonField = (name: string, label: string, fallback: unknown) => <Field name={name} label={label}><textarea id={name} className="mono" rows={5}
+    defaultValue={JSON.stringify(data[name] ?? fallback, null, 2)} onChange={event => set(name, event.target.value)} /></Field>
+  async function save(preview: boolean) {
+    setError(""); setBusy(true)
+    try {
+      const parsed = { ...data }
+      for (const key of ["forbidden_aliases", "mappings"]) if (typeof parsed[key] === "string") parsed[key] = JSON.parse(parsed[key] as string)
+      if (parsed.replacement_term_id === "") parsed.replacement_term_id = null
+      const response = await api<Envelope<Preview>>("/changes" + (preview ? "/preview" : ""), "POST", {
+        changes: [{ kind, data: parsed, ...(item ? { id: item.id, record_version: item.record_version } : {}) }],
+        reason, ...(preview ? {} : { confirmation: staged?.result.confirmation, expected_revision: staged?.dictionary_revision }),
+      })
+      if (preview) setStaged(response)
+      else { onRevision(response.dictionary_revision); close() }
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+  return <section ref={section} className="panel editor" aria-label={kinds[kind] + " 상세"}>
+    <div className="section-head"><h2>{item ? item.name : kinds[kind] + " 등록"}</h2><button onClick={close}>닫기</button></div>
+    {!editing && item ? <>
+      <p>{item.definition}</p><Status value={item.status} />
+      {item.referenced_terms && <p>참조 용어 · {item.referenced_terms.map(term => term.name).join(", ") || "없음"}</p>}
+      <details><summary>상세 속성</summary><Json value={item} /></details>
+      {admin && <Button variant="primary" label="수정" onClick={() => setEditing(true)} />}
+    </> : <form onSubmit={event => { event.preventDefault(); void save(true) }}>
+      <div className="grid">{text("name", "표준명")}{select("status", "상태", states)}{text("source", "출처")}</div>
+      <Field name="definition" label="정의"><textarea id="definition" required value={String(data.definition ?? "")} onChange={event => set("definition", event.target.value)} /></Field>
+      {kind !== "domains" && lines("synonyms", "동의어 (한 줄에 하나)")}
+      {kind === "words" && <><div className="grid">{text("english_name", "영문명")}{text("abbreviation", "영문약어")}</div>
+        <label className="check"><input type="checkbox" checked={Boolean(data.is_type_word)} onChange={event => set("is_type_word", event.target.checked)} /> 분류어</label>
+        {jsonField("forbidden_aliases", "금칙어와 대체 안내 (JSON 객체)", {})}</>}
+      {kind === "terms" && <>
+        <Field name="word-select" label="구성 단어"><div className="inline"><select id="word-select" value={selectedWord} onChange={event => setSelectedWord(event.target.value)}>
+          <option value="">단어 선택</option>{words.map(word => <option key={word.id} value={word.id}>{word.name} · {word.abbreviation}</option>)}</select>
+          <button type="button" disabled={!selectedWord} onClick={() => set("word_ids", [...ids, selectedWord])}>추가</button></div></Field>
+        <ol className="word-order">{ids.map((id, i) => <li key={id + i}>{words.find(word => word.id === id)?.name ?? id}
+          <button type="button" aria-label="앞으로 이동" disabled={!i} onClick={() => set("word_ids", ids.map((v, at) => at === i ? ids[i - 1] : at === i - 1 ? id : v))}>↑</button>
+          <button type="button" onClick={() => set("word_ids", ids.filter((_, at) => at !== i))}>제거</button></li>)}</ol>
+        {suggested && <p>물리명 후보 <code>{suggested}</code> <button type="button" onClick={() => set("physical_name", suggested)}>후보 적용</button></p>}
+        <div className="grid">{text("physical_name", "물리명")}{select("domain_id", "연결 도메인", { "": "도메인 선택", ...Object.fromEntries(domains.map(row => [row.id, row.name])) })}</div>
+        {text("usage_notes", "사용 지침")}{text("replacement_term_id", "대체 용어 ID")}
+      </>}
+      {kind === "domains" && <><div className="grid">
+        {select("logical_type", "논리 자료형", Object.fromEntries(mappingTypes.map(type => [type, type])))}
+        {text("length", "길이", "number")}{select("length_unit", "길이 단위", { "": "미지정", CHAR: "문자", BYTE: "바이트" })}
+        {text("precision", "정밀도", "number")}{text("scale", "소수 자릿수", "number")}
+      </div>{lines("allowed_values", "허용값 (한 줄에 하나)")}{text("format_description", "형식 설명")}
+        {jsonField("mappings", "DBMS 매핑 (JSON 배열)", [])}
+        <details><summary>매핑 입력 예시</summary><Json value={[{ dbms: "postgresql", verified_version: "17", physical_type: "varchar(20)", length: 20, verification: "VERIFIED", conditions: "" }]} /></details>
+      </>}
+      <Field name="reason" label="변경 사유"><input id="reason" required value={reason} onChange={event => { setReason(event.target.value); setStaged(undefined) }} /></Field>
+      {error && <div role="alert" className="error">{error}</div>}
+      <div className="inline"><Button variant="primary" type="submit" isDisabled={busy} label="변경 미리보기" />
+        {item && data.status !== "DEPRECATED" && <button type="button" onClick={() => set("status", "DEPRECATED")}>사용 중지 선택</button>}</div>
+      {staged && <div className="preview"><h3>변경 전후와 영향받는 용어</h3><Json value={{ changes: staged.result.changes, affected_terms: staged.result.affected_terms }} />
+        <Button variant="primary" isDisabled={busy} label="확인하고 반영" onClick={() => void save(false)} /></div>}
+    </form>}
+  </section>
+}
+
+function ToolScreen({ screen, revision }: { screen: "resolve" | "validate"; revision: number }) {
+  const resolve = screen === "resolve"
+  const [input, setInput] = useState("")
+  const [target, setTarget] = useState("postgresql")
+  const [result, setResult] = useState<Envelope<unknown>>()
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setError(""); setResult(undefined); setBusy(true)
+    try {
+      const data = resolve ? { logical_names: input.split("\n").map(line => line.trim()).filter(Boolean) } : JSON.parse(input)
+      setResult(await api("/" + screen, "POST", { ...data, target_dbms: target, expected_revision: revision }))
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+  return <section className="panel editor">
+    <h2>{resolve ? "논리명 해석" : "컬럼 정의 검증"}</h2>
+    <form onSubmit={submit}>
+      <Field name="target" label="대상 DBMS"><input id="target" required value={target} onChange={e => setTarget(e.target.value)} /></Field>
+      <Field name="tool-input" label={resolve ? "한글 논리명 (한 줄에 하나)" : "구조화 컬럼 정의 (JSON)"}>
+        <textarea id="tool-input" rows={6} required placeholder={resolve ? "고객번호\n주문금액" : '{"columns":[{"logical_name":"고객번호","physical_name":"cust_no","physical_type":"varchar(20)"}]}'} value={input} onChange={e => setInput(e.target.value)} />
+      </Field>
+      <button className="primary" disabled={busy}>{busy ? "확인 중…" : resolve ? "용어 찾기" : "검증"}</button>
+    </form>
+    {error && <div className="error" role="alert">{error}</div>}
+    {result && <div className="preview"><div className="inline"><h3>결과 · revision {result.dictionary_revision}</h3>
+      <CopyButton label="결과 복사" value={JSON.stringify(result, null, 2)} /></div><Json value={result.result} /></div>}
+  </section>
+}
+
+function CsvScreen({ admin, onRevision }: { admin: boolean; onRevision: (n: number) => void }) {
+  const [kind, setKind] = useState<Kind>("terms")
+  const [content, setContent] = useState("")
+  const [reason, setReason] = useState("")
+  const [result, setResult] = useState<Envelope<Preview>>()
+  const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
+  const [busy, setBusy] = useState(false)
+  async function upload(preview: boolean) {
+    setBusy(true); setError(""); setNotice("")
+    try {
+      const response = await api<Envelope<Preview>>("/imports" + (preview ? "/preview" : ""), "POST", { kind, content, reason,
+        ...(preview ? {} : { confirmation: result?.result.confirmation, expected_revision: result?.dictionary_revision }) })
+      if (preview) setResult(response)
+      else { setResult(undefined); setNotice("CSV를 반영했습니다."); onRevision(response.dictionary_revision) }
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+  return <><div className="head"><div><h1>가져오기와 내보내기</h1><p>CSV 템플릿을 내려받고 가져올 행을 검토합니다.</p></div></div>
+    <section className="panel editor">
+      <Field name="csv-kind" label="사전 종류"><select id="csv-kind" value={kind} onChange={event => { setKind(event.target.value as Kind); setResult(undefined) }}>
+        {Object.entries(kinds).map(([key, value]) => <option value={key} key={key}>{value}</option>)}</select></Field>
+      <div className="inline"><a className="button" href={"/api/v1/csv/" + kind + "?template=true"}><Download size={16} />CSV 템플릿</a>
+        <a className="button" href={"/api/v1/csv/" + kind}><Download size={16} />CSV 내보내기</a></div>
+      {admin && <form onSubmit={event => { event.preventDefault(); void upload(true) }}>
+        <p className="muted">새 항목은 ID와 버전을 비워둡니다. 수정은 내보낸 ID와 record_version을 유지합니다.</p>
+        <Field name="csv-file" label="UTF-8 CSV 파일"><input id="csv-file" type="file" accept=".csv,text/csv" required onChange={async event => {
+          const file = event.target.files?.[0]; setResult(undefined); setError(""); setContent("")
+          if (file && file.size <= 4_000_000) { try { setContent(await file.text()) } catch { setError("CSV 파일을 읽을 수 없습니다.") } }
+          else if (file) setError("4MB 이하의 CSV 파일을 선택하세요.")
+        }} /></Field>
+        <Field name="csv-reason" label="반영 사유"><input id="csv-reason" required value={reason} onChange={event => { setReason(event.target.value); setResult(undefined) }} /></Field>
+        <button className="primary" disabled={busy || !content}>오류 미리보기</button>
+      </form>}
+      {notice && <p role="status">{notice}</p>}{error && <div className="error" role="alert">{error}</div>}
+      {result && <div className="preview"><h3>{result.result.errors?.length ? "행별 오류" : "반영할 변경"}</h3>
+        <Json value={result.result.errors?.length ? result.result.errors : result.result.changes} />
+        {result.result.confirmation && <button className="primary" disabled={busy} onClick={() => void upload(false)}>확인하고 전체 반영</button>}
+      </div>}
+    </section></>
+}
+
+function AgentScreen({ user, revision }: { user: Session; revision: number }) {
+  const [tokens, setTokens] = useState<Token[]>([])
+  const [guide, setGuide] = useState<string[]>([])
+  const [raw, setRaw] = useState("")
+  const [error, setError] = useState("")
+  async function refresh() { setTokens(await api<Token[]>("/tokens")) }
+  useEffect(() => {
+    Promise.all([refresh(), api<Envelope<{ guide: string[] }>>("/policy").then(response => setGuide(response.result.guide))]).catch(err => setError(String(err)))
+  }, [])
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    setRaw(""); setError("")
+    try {
+      const response = await api<{ token: string }>("/tokens", "POST", { label: form.get("label"), hours: Number(form.get("hours")) })
+      setRaw(response.token); await refresh()
+    } catch (err) { setError(String(err)) }
+  }
+  const config = `[mcp_servers.data_standards]\nurl = "${user.mcp_url}"\nbearer_token_env_var = "STANDARDS_MCP_TOKEN"`
+  return <><div className="head"><div><h1>에이전트 연결</h1><p>사전 조회와 컬럼 검증을 위한 MCP 연결을 설정합니다.</p></div></div>
+    <section className="panel editor"><h2>MCP 주소와 토큰</h2>
+      <div className="inline"><code>{user.mcp_url}</code><CopyButton label="MCP 주소 복사" value={user.mcp_url} /></div>
+      <form className="inline form-row" onSubmit={create}>
+        <Field name="token-label" label="토큰 이름"><input id="token-label" name="label" required /></Field>
+        <Field name="token-hours" label="유효 시간"><input id="token-hours" name="hours" type="number" min="1" max="720" defaultValue="24" required /></Field>
+        <button className="primary">토큰 발급</button>
+      </form>
+      {raw && <div className="preview"><p>발급된 토큰은 이 화면에서 한 번 표시됩니다.</p><code className="wrap">{raw}</code><CopyButton label="토큰 복사" value={raw} /></div>}
+      {!!tokens.length && <ul className="token-list">{tokens.map(token => <li key={token.id}>{token.label} · {token.revoked ? "폐기됨" : new Date(token.expires_at * 1000).toLocaleString("ko-KR")}
+        {!token.revoked && <button onClick={() => { setRaw(""); api("/tokens/" + token.id, "DELETE").then(refresh).catch(err => setError(String(err))) }}>폐기</button>}</li>)}</ul>}
+      {error && <div role="alert" className="error">{error}</div>}
+      <h3>Codex 연결 설정 예시</h3><pre>{config}</pre><CopyButton label="연결 설정 복사" value={config} />
+      <h3>에이전트 사용 지침</h3><ol>{guide.map(step => <li key={step}>{step}</li>)}</ol><CopyButton label="사용 지침 복사" value={guide.join("\n")} />
+    </section><ToolScreen screen="validate" revision={revision} /></>
+}
+
+function SettingsScreen({ user: signedIn, onRevision }: { user: Session; onRevision: (n: number) => void }) {
+  const admin = signedIn.role === "ADMIN"
+  const [policy, setPolicy] = useState<Envelope<{ naming: string }>>()
+  const [history, setHistory] = useState<Envelope<JsonObject[]>>()
+  const [users, setUsers] = useState<Session[]>([])
+  const [naming, setNaming] = useState("lower")
+  const [reason, setReason] = useState("")
+  const [related, setRelated] = useState("[]")
+  const [staged, setStaged] = useState<Envelope<Preview>>()
+  const [error, setError] = useState("")
+  async function refresh() {
+    const result = await api<Envelope<{ naming: string }>>("/policy")
+    setPolicy(result); setNaming(result.result.naming); onRevision(result.dictionary_revision)
+    if (admin) {
+      const [audit, accounts] = await Promise.all([api<Envelope<JsonObject[]>>("/audit"), api<Session[]>("/users")])
+      setHistory(audit); setUsers(accounts)
+    }
+  }
+  useEffect(() => { refresh().catch(err => setError(String(err))) }, [admin])
+  async function update(preview: boolean) {
+    setError("")
+    try {
+      const response = await api<Envelope<Preview>>("/changes" + (preview ? "/preview" : ""), "POST",
+        { naming: naming === policy?.result.naming ? undefined : naming, reason, changes: JSON.parse(related),
+          ...(preview ? {} : { confirmation: staged?.result.confirmation, expected_revision: staged?.dictionary_revision }) })
+      if (preview) setStaged(response)
+      else { setStaged(undefined); await refresh() }
+    } catch (err) { setError(String(err)) }
+  }
+  async function createUser(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = event.currentTarget
+    setError("")
+    try { await api("/users", "POST", Object.fromEntries(new FormData(form))); form.reset(); await refresh() }
+    catch (err) { setError(String(err)) }
+  }
+  async function changeRole(username: string, role: string) {
+    setError("")
+    try { await api("/users/" + encodeURIComponent(username), "PATCH", { role }); await refresh() }
+    catch (err) { setError(String(err)) }
+  }
+  return <><div className="head"><div><h1>설정과 변경 이력</h1><p>명명규칙, 계정과 사전 변경 기록을 확인합니다.</p></div></div>
+    {error && <div className="error" role="alert">{error}</div>}
+    <section className="panel editor"><h2>명명규칙</h2><p>사전 revision {policy?.dictionary_revision ?? "—"} · {policy?.result.naming === "upper" ? "대문자 SNAKE_CASE" : "소문자 snake_case"}</p>
+      {admin && <form onSubmit={event => { event.preventDefault(); void update(true) }}>
+        <Field name="naming" label="물리명 스타일"><select id="naming" value={naming} onChange={event => { setNaming(event.target.value); setStaged(undefined) }}>
+          <option value="lower">소문자 snake_case</option><option value="upper">대문자 SNAKE_CASE</option></select></Field>
+        <Field name="batch" label="함께 반영할 단어·도메인·용어 변경 (JSON 배열)"><textarea id="batch" className="mono" value={related} onChange={e => { setRelated(e.target.value); setStaged(undefined) }} /></Field>
+        <p className="muted">각 편집은 kind, id, record_version, data를 포함합니다. 정책 변경 시 영향받는 활성 용어의 물리명을 명시적으로 지정하세요.</p>
+        <Field name="policy-reason" label="변경 사유"><input id="policy-reason" required value={reason} onChange={e => { setReason(e.target.value); setStaged(undefined) }} /></Field>
+        <button className="primary">변경 미리보기</button>
+        {staged && <div className="preview"><Json value={staged.result} /><button type="button" className="primary" onClick={() => void update(false)}>확인하고 반영</button></div>}
+      </form>}
+    </section>
+    {admin && <><section className="panel editor"><h2>사용자와 권한</h2>
+      <table><thead><tr><th>아이디</th><th>권한</th><th>변경</th></tr></thead><tbody>
+        {users.map(user => <AccountRow key={user.username + user.role} user={user} save={changeRole} own={user.username === signedIn.username} />)}</tbody></table>
+      <form className="inline form-row" onSubmit={createUser}>
+        <Field name="new-user" label="아이디"><input id="new-user" name="username" required /></Field>
+        <Field name="new-password" label="비밀번호"><input id="new-password" name="password" type="password" autoComplete="new-password" minLength={12} required /></Field>
+        <Field name="new-role" label="권한"><select id="new-role" name="role"><option value="VIEWER">조회 사용자</option><option value="ADMIN">관리자</option></select></Field>
+        <button className="primary">사용자 등록</button>
+      </form></section>
+      <section className="panel editor"><h2><History size={18} /> 변경 이력</h2>
+        {!history?.result.length && <p className="muted">변경 이력이 없습니다.</p>}
+        {history?.result.map(row => <details key={String(row.id)}><summary>Revision {String(row.revision)} · {String(row.reason)} · {String(row.actor)}</summary><Json value={row} /></details>)}
+      </section></>}
+  </>
+}
+
+function AccountRow({ user, save, own }: { user: Session; save: (username: string, role: string) => Promise<void>; own: boolean }) {
+  const [role, setRole] = useState(user.role)
+  return <tr><td>{user.username}</td><td><select disabled={own} aria-label={user.username + "의 권한"} value={role} onChange={event => setRole(event.target.value as Session["role"])}>
+    <option value="ADMIN">관리자</option><option value="VIEWER">조회 사용자</option></select></td>
+    <td><button disabled={role === user.role} onClick={() => void save(user.username, role)}>권한 저장</button></td></tr>
+}
+
+function App() {
+  const [user, setUser] = useState<Session | null>()
+  const [error, setError] = useState("")
+  const [screen, setScreen] = useState<Screen>("search")
+  const [dictionaryScreen, setDictionaryScreen] = useState<Screen>("search")
+  const [revision, setRevision] = useState(0)
+  function refresh() {
+    setError("")
+    api<Session>("/me").then(value => {
+      setUser(value)
+      return api<Envelope<unknown>>("/policy").then(policy => setRevision(policy.dictionary_revision))
+    }).catch(err => { setUser(null); if (!String(err).includes("로그인이 필요")) setError(String(err)) })
+  }
+  useEffect(refresh, [])
+  if (user === undefined) return <div className="empty" role="status">세션 확인 중…</div>
+  if (user === null) return <>{error && <div className="error" role="alert">{error}</div>}<Login onLogin={refresh} /></>
+  const admin = user.role === "ADMIN"
+  const isDictionary = ["search", "words", "terms", "domains"].includes(screen)
+  return <div className="shell">
+    <aside className="sidebar">
+      <div className="brand"><span className="logo"><Database size={19} /></span><strong>데이터 표준사전</strong></div>
+      <nav aria-label="주 메뉴">{nav.map(([key, label, Icon]) =>
+        <button key={key} aria-current={screen === key ? "page" : undefined} onClick={() => {
+          setScreen(key); if (["search", "words", "terms", "domains"].includes(key)) setDictionaryScreen(key)
+        }}><Icon size={18} />{label}</button>)}</nav>
+      <div className="account"><span className="avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span><div><strong>{user.username}</strong><small>{admin ? "관리자" : "조회 사용자"}</small></div>
+        <button aria-label="로그아웃" title="로그아웃" onClick={() => api("/logout", "POST").then(() => setUser(null)).catch(err => setError(String(err)))}><LogOut size={16} /></button></div>
+    </aside>
+    <main><header className="topbar"><span className="breadcrumb"><Database size={16} /><ChevronRight size={13} />{nav.find(([key]) => key === screen)?.[1]}</span><Badge variant="neutral" label={`사전 리비전 ${revision}`} /></header>
+      <div className="workspace">{error && <div role="alert" className="error">{error}</div>}
+        <div hidden={!isDictionary}><Dictionary screen={dictionaryScreen} admin={admin} revision={revision} onRevision={setRevision} /></div>
+        {screen === "resolve" && <><div className="head"><div><h1>용어 찾기</h1><p>등록 표준, 동의어와 조합 후보를 구분합니다.</p></div></div><ToolScreen screen="resolve" revision={revision} /></>}
+        {screen === "csv" && <CsvScreen admin={admin} onRevision={setRevision} />}
+        {screen === "agent" && <AgentScreen user={user} revision={revision} />}
+        {screen === "settings" && <SettingsScreen user={user} onRevision={setRevision} />}
+      </div>
+    </main>
+  </div>
+}
+
+createRoot(document.getElementById("root")!).render(<Theme theme={neutralTheme} mode="light"><App /></Theme>)

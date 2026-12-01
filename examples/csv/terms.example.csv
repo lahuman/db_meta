@@ -1,0 +1,2 @@
+id,record_version,name,definition,status,source,physical_name,domain_id,word_ids,synonyms,usage_notes,replacement_term_id
+,,상품코드,상품 식별용 코드,ACTIVE,INTERNAL,prod_cd,DOMAIN_ID,"[""PRODUCT_WORD_ID"",""CODE_WORD_ID""]","[""제품코드""]",판매 상품을 식별하는 컬럼에 사용,

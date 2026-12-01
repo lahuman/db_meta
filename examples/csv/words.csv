@@ -1,0 +1,3 @@
+id,record_version,name,definition,status,source,english_name,abbreviation,synonyms,forbidden_aliases,is_type_word
+,,상품,판매하는 상품,ACTIVE,INTERNAL,Product,prod,"[""제품""]",{},false
+,,코드,식별용으로 부여한 문자,ACTIVE,INTERNAL,Code,cd,[],{},true

@@ -1,0 +1,140 @@
+from typing import Any, Generic, Literal, TypeVar
+
+from pydantic import BaseModel, ConfigDict
+
+from dictionary.contracts import DomainQuery, Resolve, Search, Target, TermQuery, Validate
+from dictionary.service import dictionary, envelope, mapping_for, record, resolve, search, snapshot, term_detail, validate
+
+
+GUIDE = (
+    "get_standard_policy로 대상 DBMS와 revision을 확인하고 이후 expected_revision을 전달합니다.",
+    "resolve_terms로 논리명을 일괄 해석하고 업무 정의가 맞는 활성 등록 용어의 정식명을 사용합니다.",
+    "등록 물리명과 DBMS 타입, 길이, 정밀도, 스케일을 유지합니다.",
+    "후보·모호함·미등록·사용 중지·매핑 누락을 미해결로 보고합니다.",
+    "기존 컬럼과 차이를 보고하고 이름 변경 및 데이터 마이그레이션 영향은 별도로 검토합니다.",
+    "프로퍼티 이름은 코드 관례를 따르고 ORM에 실제 표준 물리명을 명시합니다.",
+    "PK, FK, NULL, 기본값, 자동증가는 업무 요구와 기존 스키마를 근거로 결정합니다.",
+    "생성한 실제 결과에서 구조화 컬럼 정의를 추출하여 validate_schema를 호출합니다.",
+    "FAIL은 수정 후 다시 검증하며, INCOMPLETE는 미확인 항목을 보고합니다.",
+    "REVISION_MISMATCH이면 다시 조회하고 생성 결과를 재검토합니다.",
+    "연결 실패, 미검증 및 미해결 항목이 있는 결과는 표준 검증 완료로 보고할 수 없습니다.",
+    "최종 보고에 term_id, domain_id, 물리명, 타입, revision, 검증 결과 및 미해결 항목을 기록합니다.",
+)
+
+
+Result = TypeVar("Result")
+
+
+class Envelope(BaseModel, Generic[Result]):
+    schema_version: str
+    dictionary_revision: int
+    result: Result
+    warnings: list[str]
+
+
+class Detail(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    name: str
+    definition: str
+    status: str
+    record_version: int
+
+
+class PolicyResult(BaseModel):
+    naming: Literal["lower", "upper"]
+    target_dbms: str
+    validated_dbms: list[str]
+    mapping_storage: str
+    identifier_bytes: int | None
+    quote_uppercase: bool
+    guide: list[str]
+
+
+class SearchResult(BaseModel):
+    items: list[Detail]
+    page: int
+    page_size: int
+    total: int
+    next_page: int | None
+    alias_status: str | None
+    alias_targets: list[str]
+
+
+class DomainResult(Detail):
+    domain_id: str
+    logical_type: str
+    mappings: list[dict[str, Any]]
+    mapping_status: str
+    target_dbms: str
+
+
+class TermResult(Detail):
+    term_id: str
+    logical_name: str
+    physical_name: str
+    domain_id: str
+    domain: Detail
+    words: list[Detail]
+    usage_notes: str
+    ready_for_generation: bool
+    mapping_status: str
+    target_dbms: str
+
+
+class Resolution(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    input: str
+    status: Literal["EXACT_MATCH", "ALIAS_MATCH", "CANDIDATE", "AMBIGUOUS", "NOT_FOUND", "DEPRECATED"]
+    reason: str
+    mapping_status: str
+    ready_for_generation: bool
+
+
+class Violation(BaseModel):
+    rule_code: str
+    table: str
+    column: str
+    expected: Any
+    actual: Any
+    guidance: str
+    severity: Literal["FAIL", "INCOMPLETE"]
+
+
+class ValidationResult(BaseModel):
+    status: Literal["PASS", "FAIL", "INCOMPLETE"]
+    violations: list[Violation]
+    applied: list[dict[str, str]]
+    scope: str
+
+
+TOOLS = {
+    "get_standard_policy": (Target, Envelope[PolicyResult], "명명규칙, 지원 DBMS, 사전 revision과 에이전트 지침을 조회합니다."),
+    "search_dictionary": (Search, Envelope[SearchResult], "한글명, 영문명, 약어와 등록 동의어로 사전을 검색합니다."),
+    "get_term": (TermQuery, Envelope[TermResult], "용어 ID의 순서 있는 단어 구성과 연결 도메인 및 대상 매핑을 조회합니다."),
+    "get_domain": (DomainQuery, Envelope[DomainResult], "도메인 ID의 논리 제약과 DBMS별 물리 타입을 조회합니다."),
+    "resolve_terms": (Resolve, Envelope[list[Resolution]], "여러 논리명을 등록 용어, 동의어 또는 조합 후보로 해석합니다."),
+    "validate_schema": (Validate, Envelope[ValidationResult], "구조화 컬럼의 이름과 물리 타입을 사전 기준으로 검증합니다."),
+}
+
+
+def run(name, request):
+    with dictionary(expected_revision=getattr(request, "expected_revision", None)) as (db, policy):
+        target = getattr(request, "target_dbms", "postgresql")
+        if name == "get_standard_policy":
+            result = {"naming": policy.naming, "target_dbms": target, "validated_dbms": ["postgresql"],
+                      "mapping_storage": "additional DBMS accepted", "identifier_bytes": 63 if target == "postgresql" else None,
+                      "quote_uppercase": target == "postgresql" and policy.naming == "upper", "guide": GUIDE}
+        elif name == "search_dictionary":
+            result = search(db, **request.model_dump(exclude={"expected_revision"}))
+        elif name == "get_term":
+            result = term_detail(record(db, "terms", request.term_id), target)
+        elif name == "get_domain":
+            domain = record(db, "domains", request.domain_id)
+            result = {**snapshot(domain), "domain_id": domain.id, **mapping_for(domain, target)}
+        elif name == "resolve_terms":
+            result = resolve(db, policy, request.logical_names, target)
+        else:
+            columns = request.columns or [column.model_copy(update={"table": table.name}) for table in request.tables for column in table.columns]
+            result = validate(db, policy, columns, target)
+        return envelope(policy, result)

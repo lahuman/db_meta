@@ -1,0 +1,69 @@
+import hashlib
+import os
+import secrets
+import time
+from uuid import uuid4
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi import HTTPException, Request
+
+from dictionary.models import Credential, Session, User
+
+
+PASSWORDS = PasswordHasher()
+DUMMY = PASSWORDS.hash(secrets.token_urlsafe(32))
+PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")
+COOKIE = "standards_session"
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def issue(db, owner, scope, label, lifetime):
+    raw = secrets.token_urlsafe(32)
+    row = Credential(id=str(uuid4()), digest=digest(raw), owner=owner, scope=scope,
+                     label=label, expires_at=int(time.time()) + lifetime)
+    db.add(row)
+    return raw, row
+
+
+def authenticate(raw, scope):
+    if not raw or len(raw) > 128:
+        return None
+    with Session() as db:
+        cred = db.get(Credential, digest(raw))
+        if cred is None or cred.scope != scope or cred.revoked or cred.expires_at <= time.time():
+            return None
+        return db.get(User, cred.owner)
+
+
+def csrf(request):
+    if request.headers.get("origin") != PUBLIC_URL or request.headers.get("x-standards-request") != "1":
+        raise HTTPException(403, "서비스 주소와 요청 헤더를 확인하세요.")
+
+
+def current_user(request: Request):
+    user = authenticate(request.cookies.get(COOKIE), "web:session")
+    if user is None:
+        raise HTTPException(401, "로그인이 필요합니다.")
+    if request.method not in {"GET", "HEAD"}:
+        csrf(request)
+    return user
+
+
+def admin(request: Request):
+    user = current_user(request)
+    if user.role != "ADMIN":
+        raise HTTPException(403, "관리자 권한이 필요합니다.")
+    return user
+
+
+def credentials_user(db, username, password):
+    user = db.get(User, username)
+    try:
+        PASSWORDS.verify(user.password_hash if user else DUMMY, password)
+    except VerifyMismatchError:
+        return None
+    return user
