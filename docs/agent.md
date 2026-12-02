@@ -26,7 +26,7 @@ codex mcp add data_standards --url http://localhost:8000/mcp --bearer-token-env-
 | `get_domain` | `domain_id`, 선택 `target_dbms` | 논리 제약과 저장된 매핑, 선택된 물리 타입 |
 | `resolve_terms` | `logical_names`, 선택 `target_dbms`, `code_style` | 등록·조합 후보·모호함·미등록·사용 중지 구분, 등록 용어의 DB 물리명과 코드 이름, 별도 매핑 상태 |
 | `resolve_code_names` | `code_names`, 선택 `target_dbms`, `code_style` | 코드 이름에 대응하는 표준용어와 DB 물리명, 모호한 경우 후보 목록 |
-| `validate_schema` | `columns`, `tables`, PostgreSQL `ddl` 중 하나, 선택 `target_dbms` | `PASS` / `FAIL` / `INCOMPLETE`, 위반과 적용 표준 |
+| `validate_schema` | `columns`, `tables`, `ddl` 중 하나, 선택 `target_dbms` (`postgresql`, `oracle`, `mysql`) | `PASS` / `FAIL` / `INCOMPLETE`, 위반과 적용 표준 |
 
 정책을 제외한 요청에는 `expected_revision`을 지정할 수 있습니다. 정상 결과는 `schema_version`, `dictionary_revision`, `result`, `warnings`를 담으며 구조화 결과와 JSON 텍스트를 함께 반환합니다. 도구 목록에서 입력·출력 JSON Schema를 조회할 수 있습니다. `REVISION_MISMATCH`는 도구 오류 JSON 텍스트의 `details.dictionary_revision`에 현재 값을 보냅니다. 표준 위반은 정상 검증 결과의 `FAIL`입니다.
 
@@ -38,7 +38,7 @@ codex mcp add data_standards --url http://localhost:8000/mcp --bearer-token-env-
 4. 후보, 모호함, 미등록, 사용 중지, 미지원 매핑과 적용 조건은 미해결로 기록합니다. 확인된 항목부터 작성할 수 있으며 미해결이 있으면 전체 검증 완료로 보고할 수 없습니다.
 5. 기존 컬럼과 다르면 차이를 보고합니다. 이름 변경과 데이터 마이그레이션 영향은 별도로 다룹니다.
 6. 변수·속성에는 `code_name`을 참고하고, SQL과 ORM의 DB 컬럼 매핑에는 `physical_name`을 적용합니다. PK, FK, NULL, 기본값, 자동증가는 업무 요구와 기존 스키마를 근거로 결정합니다.
-7. PostgreSQL `CREATE TABLE`은 SQL 본문을 `ddl`로 전달합니다. ORM 결과는 구조화 컬럼을 `columns` 또는 `tables`로 전달합니다. `FAIL`은 수정해 재검증하고, `INCOMPLETE`는 확인하지 못한 항목을 보고합니다.
+7. PostgreSQL·Oracle·MySQL `CREATE TABLE`은 SQL 본문을 `ddl`로, 대상 엔진을 `target_dbms`로 전달합니다. ORM 결과는 구조화 컬럼을 `columns` 또는 `tables`로 전달합니다. `FAIL`은 수정해 재검증하고, `INCOMPLETE`는 확인하지 못한 항목을 보고합니다.
 8. `REVISION_MISMATCH`이면 사전을 다시 조회하고 결과를 재검토합니다. 연결 실패와 검증 미수행은 `PASS`로 보고할 수 없습니다.
 9. 최종 보고에는 사용한 `term_id`와 `domain_id`, 물리명·타입, revision, 검증 결과와 미해결 항목을 남깁니다.
 
@@ -46,7 +46,9 @@ codex mcp add data_standards --url http://localhost:8000/mcp --bearer-token-env-
 
 `resolve_terms`에 `API사용여부`를 보내면 `physical_name`은 `api_use_yn`, 기본 `code_name`은 `apiUseYn`입니다. `code_style`로 `upperCamel`(`ApiUseYn`)이나 `snake`(`api_use_yn`)를 선택할 수 있습니다. `resolve_code_names`에 세 표기 중 하나를 보내면 등록된 논리명과 `term_id`를 찾습니다. 이 도구의 `code_style`은 응답 표기를 선택합니다. 이름이 모호하면 `AMBIGUOUS`와 후보를 반환하므로 업무 정의를 확인합니다. `ready_for_code_naming`은 활성 용어의 코드 이름 제공 여부이며 SQL 생성에는 `ready_for_generation`을 확인합니다.
 
-공공 표준이 로드된 사전에서 `get_standard_policy`로 revision을 조회한 뒤 [api_registry_example.sql](../examples/api_registry_example.sql)의 파일 내용을 `validate_schema`의 `ddl` 필드로 보낼 수 있습니다. DDL 모드에서는 물리명으로 용어를 찾습니다. 컬럼을 직접 선언한 `CREATE TABLE`의 이름과 스칼라 타입을 검증하며, SQL 실행과 `NOT NULL`·`CHECK` 등의 제약 동작 검사는 범위 밖입니다. `LIKE`, 상속, 사용자 정의 타입, 다른 SQL 문이 포함되면 입력 오류를 반환합니다.
+공공 표준과 대상 DBMS 매핑이 로드된 사전에서 `get_standard_policy`로 revision을 조회한 뒤, [PostgreSQL](../examples/api_registry_example.sql), [Oracle](../examples/api_registry_example_oracle.sql), [MySQL](../examples/api_registry_example_mysql.sql) 예제 중 하나를 `validate_schema`에 보냅니다. SQL 본문을 `ddl`로, 대상 엔진을 `target_dbms`로, 조회한 revision을 `expected_revision`으로 지정합니다.
+
+DDL 모드는 등록 물리명으로 용어를 찾고 컬럼을 직접 선언한 `CREATE TABLE`의 스칼라 타입을 비교합니다. Oracle의 `CHAR`·`BYTE` 길이 단위도 비교합니다. Oracle·MySQL은 `STORED_ONLY` 매핑도 타입 일치 여부를 판정합니다. `PASS`는 사전 매핑과의 일치를 뜻하며, 엔진 실행, 환경별 적용 조건, `NOT NULL`·`CHECK` 등의 제약 동작은 범위 밖입니다. `LIKE`, `AS SELECT`, 상속, 사용자 정의 타입, 다른 SQL 문은 입력 오류를 반환합니다.
 
 데모 데이터를 초기화한 뒤 발급한 토큰을 설정합니다. SDK 예제는 조회한 표준으로 SQLAlchemy 테이블을 생성하고, PostgreSQL 방언으로 컴파일한 실제 컬럼 정의를 검증합니다.
 

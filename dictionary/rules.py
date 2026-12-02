@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 Status = Literal["DRAFT", "ACTIVE", "DEPRECATED"]
 Kind = Literal["words", "terms", "domains"]
+DDL_DBMS = ("postgresql", "oracle", "mysql")
 
 
 class Input(BaseModel):

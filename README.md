@@ -21,7 +21,7 @@ docker compose ps
 | 헬스체크 | [http://localhost:8000/health](http://localhost:8000/health) |
 | MCP Streamable HTTP | [http://localhost:8000/mcp](http://localhost:8000/mcp) |
 
-**표준도메인 → 수정 → DBMS별 매핑**에서 PostgreSQL, Oracle, MySQL과 다른 DBMS의 버전·물리 타입을 도메인마다 등록할 수 있습니다. **용어 찾기**에서 대상 DBMS를 선택하면 해당 물리 타입과 매핑 상태를 조회합니다. PostgreSQL은 `validate_schema` 자동 검증을 지원하며, Oracle과 MySQL 매핑은 `STORED_ONLY`로 조회됩니다.
+**표준도메인 → 수정 → DBMS별 매핑**에서 PostgreSQL, Oracle, MySQL과 다른 DBMS의 버전·물리 타입을 도메인마다 등록할 수 있습니다. **용어 찾기**에서 대상 DBMS의 물리 타입과 매핑 상태를 조회합니다. MCP `validate_schema`는 PostgreSQL·Oracle·MySQL `CREATE TABLE`의 컬럼을 사전 매핑과 비교합니다.
 
 앱 시작 시 Alembic 마이그레이션과 최초 관리자 생성이 실행됩니다. 이후 컨테이너를 재시작해도 표준, 계정, 이력은 PostgreSQL 볼륨에 유지됩니다. 기존 관리자의 비밀번호는 `.env`의 초기 설정을 바꾸어도 재설정되지 않습니다.
 
@@ -46,7 +46,9 @@ python -m pytest -q
 
 테스트는 기본적으로 임시 SQLite 사전과 실제 루프백 HTTP 서버를 사용합니다. **새 테스트 전용 PostgreSQL 데이터베이스**의 URL을 `TEST_DATABASE_URL`로 지정하면 같은 수용 시나리오를 PostgreSQL에서 실행합니다. 데이터가 있는 DB에는 지정하지 마세요. 검증 결과는 [검증 기록](docs/verification.md)에 남겼습니다.
 
-### PostgreSQL 예제 DDL과 제약 검증
+### DBMS별 예제 DDL과 PostgreSQL 제약 검증
+
+[Oracle 예제](examples/api_registry_example_oracle.sql)와 [MySQL 예제](examples/api_registry_example_mysql.sql)는 각각 `target_dbms: "oracle"`, `target_dbms: "mysql"`과 함께 `validate_schema`의 `ddl`에 전달합니다. 사전에는 대상 DBMS 매핑이 등록되어 있어야 합니다.
 
 재사용 가능한 테이블 정의는 [api_registry_example.sql](examples/api_registry_example.sql)에 있습니다.
 

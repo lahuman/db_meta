@@ -13,9 +13,10 @@ from sqlalchemy import delete, func, insert, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased, lazyload
 
+from dictionary.ddl import type_signature
 from dictionary.lookup import lookup_digest, lookup_entries
 from dictionary.models import Audit, Domain, LookupKey, Mapping, Policy, Session, Term, TermWord, Word
-from dictionary.rules import INPUTS, RuleError, compose, identifier_issue, normalize, pg_type, validate_domain
+from dictionary.rules import DDL_DBMS, INPUTS, RuleError, compose, identifier_issue, normalize, pg_type, validate_domain
 
 
 MODELS = {"words": Word, "terms": Term, "domains": Domain}
@@ -448,12 +449,14 @@ def validate(db, policy, columns, target):
             issues.append({"rule_code": code, "table": col.table, "column": col.physical_name, "expected": expected,
                            "actual": actual, "guidance": guidance, "severity": "INCOMPLETE" if incomplete else "FAIL"})
 
-        effective = col.physical_name if col.quoted else col.physical_name.lower()
-        if target == "postgresql":
+        if target in DDL_DBMS:
+            effective = (col.physical_name if col.quoted else col.physical_name.upper()) if target == "oracle" else (
+                col.physical_name if target == "postgresql" and col.quoted else col.physical_name.lower())
             duplicate = (col.table, effective)
             if duplicate in seen:
                 issue("DUPLICATE_COLUMN", "고유 컬럼명", effective, "중복 컬럼 정의를 제거하세요.")
             seen.add(duplicate)
+        if target == "postgresql":
             violation = identifier_issue(col.physical_name, policy.naming, col.quoted)
             if violation:
                 issue(violation, policy.naming, col.physical_name, "식별자 규칙과 인용 여부를 확인하세요.")
@@ -470,16 +473,22 @@ def validate(db, policy, columns, target):
         if col.physical_name != term.physical_name:
             issue("PHYSICAL_NAME_MISMATCH", term.physical_name, col.physical_name, "등록 물리명을 사용하세요.")
         mapping = mapping_for(term.domain, target)
-        if mapping["mapping_status"] != "SUPPORTED":
+        can_compare = mapping["mapping_status"] == "SUPPORTED" or (
+            target in {"oracle", "mysql"} and mapping["mapping_status"] == "STORED_ONLY")
+        if not can_compare:
             issue(mapping["mapping_status"], "SUPPORTED", target, "검증된 DBMS 매핑과 적용 조건을 확인하세요.", True)
             continue
-        expected = pg_type(mapping["physical_type"], mapping["length"], mapping["precision"], mapping["scale"])
-        actual = pg_type(col.physical_type, col.length, col.precision, col.scale)
+        expected = type_signature(target, mapping["physical_type"], mapping["length"], mapping["precision"], mapping["scale"])
+        if expected is None:
+            issue("UNSUPPORTED_MAPPING", "지원되는 스칼라 타입", mapping["physical_type"], "등록된 물리 타입과 타입 매개변수를 확인하세요.", True)
+            continue
+        actual = type_signature(target, col.physical_type, col.length, col.precision, col.scale)
         if actual != expected:
-            issue("TYPE_MISMATCH", expected, col.model_dump(include={"physical_type", "length", "precision", "scale"}), "등록된 타입과 길이·정밀도·스케일을 적용하세요.")
+            issue("TYPE_MISMATCH", expected if target == "postgresql" else mapping["physical_type"],
+                  col.model_dump(include={"physical_type", "length", "precision", "scale"}), "등록된 타입과 길이·정밀도·스케일을 적용하세요.")
         applied.append({"term_id": term.id, "domain_id": term.domain_id, "physical_name": term.physical_name, "physical_type": mapping["physical_type"]})
     return {"status": "FAIL" if any(item["severity"] == "FAIL" for item in issues) else "INCOMPLETE" if issues else "PASS",
-            "violations": issues, "applied": applied, "scope": "제출된 구조화 컬럼 정의. 실제 데이터, SQL 문법과 제약 생성 여부는 검사 범위 밖입니다."}
+            "violations": issues, "applied": applied, "scope": "제출된 컬럼의 물리명과 사전 매핑 타입 비교. 엔진 실행, 환경별 적용 조건과 제약 동작은 검사 범위 밖입니다."}
 
 
 def export_csv(db, kind, template=False):

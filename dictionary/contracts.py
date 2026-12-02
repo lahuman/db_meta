@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
 
-from dictionary.rules import Column, Input, Kind, Status
+from dictionary.rules import DDL_DBMS, Column, Input, Kind, Status
 
 Dbms = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$", max_length=40)]
 Name = Annotated[str, StringConstraints(min_length=1, max_length=200, strip_whitespace=True)]
@@ -54,14 +54,14 @@ class Table(Input):
 class Validate(Revision, Target):
     columns: list[Column] = Field(default_factory=list, max_length=500)
     tables: list[Table] = Field(default_factory=list, max_length=100)
-    ddl: str | None = Field(default=None, min_length=1, max_length=100_000, description="PostgreSQL CREATE TABLE SQL")
+    ddl: str | None = Field(default=None, min_length=1, max_length=100_000, description="PostgreSQL, Oracle 또는 MySQL CREATE TABLE SQL")
 
     @model_validator(mode="after")
     def check_columns(self):
         if sum((bool(self.columns), bool(self.tables), self.ddl is not None)) != 1 or sum(len(table.columns) for table in self.tables) > 500:
             raise ValueError("columns, tables, ddl 중 하나로 최대 500개 컬럼을 제출하세요.")
-        if self.ddl is not None and self.target_dbms != "postgresql":
-            raise ValueError("DDL 입력은 PostgreSQL만 지원합니다.")
+        if self.ddl is not None and self.target_dbms not in DDL_DBMS:
+            raise ValueError("DDL 입력은 PostgreSQL, Oracle, MySQL을 지원합니다.")
         return self
 
 

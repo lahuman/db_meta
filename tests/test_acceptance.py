@@ -312,7 +312,15 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
     registered = {}
     for name in ("API명", "API사용여부", "API설명"):
         data = dict(terms[name])
-        domain = insert(admin, "domains", domains[data.pop("domain")] | provenance)
+        source_domain = domains[data.pop("domain")]
+        pg_mapping, = source_domain["mappings"]
+        family, width = pg_mapping["physical_type"].removesuffix(")").split("(")
+        oracle_family = "varchar2" if family == "varchar" else family
+        domain = insert(admin, "domains", source_domain | provenance | {"mappings": [pg_mapping,
+            {"dbms": "oracle", "verified_version": "23ai", "physical_type": f"{oracle_family}({width} char)", "length": int(width),
+             "conditions": "DB 환경과 제약 조건을 별도로 확인합니다."},
+            {"dbms": "mysql", "verified_version": "8.4", "physical_type": f"{family}({width})", "length": int(width)},
+        ]})
         parts = data["physical_name"].split("_")
         for abbr in parts:
             if abbr not in word_ids:
@@ -335,7 +343,8 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
         "domain_id": alternate_domain["id"], "word_ids": [alternate_word["id"]], "status": "ACTIVE",
     })
 
-    ddl = (Path(__file__).resolve().parents[1] / "examples" / "api_registry_example.sql").read_text(encoding="utf-8")
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    ddl = (examples / "api_registry_example.sql").read_text(encoding="utf-8")
     columns = [
         {"physical_name": "api_nm", "physical_type": "varchar(300)"},
         {"physical_name": "api_use_yn", "physical_type": "char(1)"},
@@ -350,6 +359,7 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
                     await session.initialize()
                     policy = await session.call_tool("get_standard_policy")
                     revision = policy.structuredContent["dictionary_revision"]
+                    assert policy.structuredContent["result"]["validated_dbms"] == ["postgresql", "oracle", "mysql"]
                     args = {"expected_revision": revision}
 
                     async def lookup(tool, inputs):
@@ -400,6 +410,32 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
                         assert result["status"] == status
                         assert any(item["term_id"] == term_id and item["physical_name"] == term["physical_name"]
                                    and item["physical_type"] == "char(1)" for item in result["applied"])
+                    for target, expected_type, incorrect_types in (
+                        ("oracle", "CHAR(1 CHAR)", ["CHAR(2 CHAR)", "CHAR(1 BYTE)", "NUMBER(1)"]),
+                        ("mysql", "CHAR(1)", ["CHAR(2)", "TINYINT(1)"]),
+                    ):
+                        options = {"target_dbms": target}
+                        dialect_ddl = (examples / f"api_registry_example_{target}.sql").read_text(encoding="utf-8")
+                        resolved, = await lookup("resolve_terms", {**options, "logical_names": [logical_name]})
+                        assert resolved["term"]["term_id"] == term_id
+                        assert resolved["mapping_status"] == "STORED_ONLY"
+                        passed = await lookup("validate_schema", {**options, "ddl": dialect_ddl})
+                        assert passed["status"] == "PASS" and not passed["violations"] and len(passed["applied"]) == 3
+                        applied, = [entry for entry in passed["applied"] if entry["physical_name"] == "api_use_yn"]
+                        assert (applied["term_id"], applied["domain_id"], applied["physical_type"]) == (
+                            term_id, term["domain_id"], expected_type.lower(),
+                        )
+                        for wrong_type in incorrect_types:
+                            failed = await lookup("validate_schema", {**options, "ddl": dialect_ddl.replace(expected_type, wrong_type)})
+                            assert failed["status"] == "FAIL"
+                            violation, = failed["violations"]
+                            assert (violation["rule_code"], violation["column"], violation["expected"]) == (
+                                "TYPE_MISMATCH", "api_use_yn", expected_type.lower(),
+                            )
+                        for invalid, code in ((dialect_ddl + "SELECT 1;", "UNSUPPORTED_DDL"),
+                                              ("CREATE TABLE t AS SELECT 1;", "UNSUPPORTED_DDL")):
+                            error = await session.call_tool("validate_schema", {**args, **options, "ddl": invalid})
+                            assert error.isError and json.loads(error.content[0].text)["code"] == code
                     for invalid, code in (
                         ("CREATE TABLE incomplete (", "INVALID_DDL"),
                         (ddl + "\nSELECT 1;", "UNSUPPORTED_DDL"),
@@ -442,7 +478,7 @@ def test_deprecated_and_stored_mapping_are_unresolved(admin):
     assert not any(row["ready_for_generation"] for row in results)
     policy = admin.get("/api/v1/policy").json()
     assert {"mysql", "oracle", "postgresql"} <= set(policy["result"]["stored_dbms"])
-    assert policy["result"]["validated_dbms"] == ["postgresql"]
+    assert policy["result"]["validated_dbms"] == ["postgresql", "oracle", "mysql"]
     mappings = admin.get(f"/api/v1/records/domains/{domain['id']}").json()["result"]["mappings"]
     assert {mapping["dbms"] for mapping in mappings} == {"mysql", "oracle", "postgresql"}
     for target, status, physical_type in [("oracle", "STORED_ONLY", "boolean"), ("postgresql", "SUPPORTED", "boolean")]:

@@ -6,6 +6,7 @@ from sqlalchemy import select
 from dictionary.contracts import CodeStyle, DomainQuery, Resolve, ResolveCodeNames, Search, Target, TermQuery, Validate
 from dictionary.ddl import extract_columns
 from dictionary.models import Mapping
+from dictionary.rules import DDL_DBMS
 from dictionary.service import dictionary, envelope, mapping_for, record, resolve, resolve_code_names, search, snapshot, term_detail, validate
 
 
@@ -17,7 +18,8 @@ GUIDE = (
     "기존 컬럼과 차이를 보고하고 이름 변경 및 데이터 마이그레이션 영향은 별도로 검토합니다.",
     "코드에는 code_name을, SQL과 ORM의 DB 컬럼 매핑에는 physical_name을 사용합니다. 기존 코드 이름은 resolve_code_names로 역조회합니다.",
     "PK, FK, NULL, 기본값, 자동증가는 업무 요구와 기존 스키마를 근거로 결정합니다.",
-    "생성한 PostgreSQL CREATE TABLE DDL 또는 실제 구조화 컬럼 정의로 validate_schema를 호출합니다.",
+    "생성한 PostgreSQL, Oracle, MySQL CREATE TABLE DDL 또는 구조화 컬럼 정의로 validate_schema를 호출합니다.",
+    "Oracle·MySQL의 검증은 저장된 타입과의 비교입니다. 매핑 조건과 실제 엔진 호환성은 별도로 확인합니다.",
     "FAIL은 수정 후 다시 검증하며, INCOMPLETE는 미확인 항목을 보고합니다.",
     "REVISION_MISMATCH이면 다시 조회하고 생성 결과를 재검토합니다.",
     "연결 실패, 미검증 및 미해결 항목이 있는 결과는 표준 검증 완료로 보고할 수 없습니다.",
@@ -125,7 +127,7 @@ TOOLS = {
     "get_domain": (DomainQuery, Envelope[DomainResult], "도메인 ID의 논리 제약과 DBMS별 물리 타입을 조회합니다."),
     "resolve_terms": (Resolve, Envelope[list[Resolution]], "여러 논리명을 등록 용어, 동의어 또는 조합 후보로 해석합니다."),
     "resolve_code_names": (ResolveCodeNames, Envelope[list[Resolution]], "camelCase, PascalCase 또는 snake_case 이름에서 등록 표준용어를 역조회합니다."),
-    "validate_schema": (Validate, Envelope[ValidationResult], "구조화 컬럼 또는 PostgreSQL CREATE TABLE의 컬럼명과 물리 타입을 사전 기준으로 검증합니다."),
+    "validate_schema": (Validate, Envelope[ValidationResult], "구조화 컬럼 또는 PostgreSQL·Oracle·MySQL CREATE TABLE의 컬럼명과 물리 타입을 사전 기준으로 검증합니다."),
 }
 
 
@@ -133,7 +135,7 @@ def run(name, request):
     with dictionary(expected_revision=getattr(request, "expected_revision", None)) as (db, policy):
         target = getattr(request, "target_dbms", "postgresql")
         if name == "get_standard_policy":
-            result = {"naming": policy.naming, "target_dbms": target, "validated_dbms": ["postgresql"],
+            result = {"naming": policy.naming, "target_dbms": target, "validated_dbms": list(DDL_DBMS),
                       "stored_dbms": list(db.scalars(select(Mapping.dbms).distinct().order_by(Mapping.dbms))),
                       "mapping_storage": "additional DBMS accepted", "identifier_bytes": 63 if target == "postgresql" else None,
                       "quote_uppercase": target == "postgresql" and policy.naming == "upper", "guide": GUIDE}
@@ -150,7 +152,7 @@ def run(name, request):
             result = resolve_code_names(db, request.code_names, target, request.code_style)
         else:
             if request.ddl is not None:
-                columns = extract_columns(request.ddl)
+                columns = extract_columns(request.ddl, target)
             else:
                 columns = request.columns or [column.model_copy(update={"table": table.name}) for table in request.tables for column in table.columns]
             result = validate(db, policy, columns, target)
