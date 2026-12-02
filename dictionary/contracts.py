@@ -6,6 +6,7 @@ from dictionary.rules import Column, Input, Kind, Status
 
 Dbms = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$", max_length=40)]
 Name = Annotated[str, StringConstraints(min_length=1, max_length=200, strip_whitespace=True)]
+CodeStyle = Literal["lowerCamel", "upperCamel", "snake"]
 
 
 class Target(Input):
@@ -28,6 +29,7 @@ class Search(Revision):
 
 class TermQuery(Revision, Target):
     term_id: str
+    code_style: CodeStyle = "lowerCamel"
 
 
 class DomainQuery(Revision, Target):
@@ -36,6 +38,12 @@ class DomainQuery(Revision, Target):
 
 class Resolve(Revision, Target):
     logical_names: list[Name] = Field(min_length=1, max_length=100)
+    code_style: CodeStyle = "lowerCamel"
+
+
+class ResolveCodeNames(Revision, Target):
+    code_names: list[Name] = Field(min_length=1, max_length=100)
+    code_style: CodeStyle = "lowerCamel"
 
 
 class Table(Input):

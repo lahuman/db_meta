@@ -1,10 +1,10 @@
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from dictionary.contracts import DomainQuery, Resolve, Search, Target, TermQuery, Validate
+from dictionary.contracts import CodeStyle, DomainQuery, Resolve, ResolveCodeNames, Search, Target, TermQuery, Validate
 from dictionary.ddl import extract_columns
-from dictionary.service import dictionary, envelope, mapping_for, record, resolve, search, snapshot, term_detail, validate
+from dictionary.service import dictionary, envelope, mapping_for, record, resolve, resolve_code_names, search, snapshot, term_detail, validate
 
 
 GUIDE = (
@@ -13,7 +13,7 @@ GUIDE = (
     "등록 물리명과 DBMS 타입, 길이, 정밀도, 스케일을 유지합니다.",
     "후보·모호함·미등록·사용 중지·매핑 누락을 미해결로 보고합니다.",
     "기존 컬럼과 차이를 보고하고 이름 변경 및 데이터 마이그레이션 영향은 별도로 검토합니다.",
-    "프로퍼티 이름은 코드 관례를 따르고 ORM에 실제 표준 물리명을 명시합니다.",
+    "코드에는 code_name을, SQL과 ORM의 DB 컬럼 매핑에는 physical_name을 사용합니다. 기존 코드 이름은 resolve_code_names로 역조회합니다.",
     "PK, FK, NULL, 기본값, 자동증가는 업무 요구와 기존 스키마를 근거로 결정합니다.",
     "생성한 PostgreSQL CREATE TABLE DDL 또는 실제 구조화 컬럼 정의로 validate_schema를 호출합니다.",
     "FAIL은 수정 후 다시 검증하며, INCOMPLETE는 미확인 항목을 보고합니다.",
@@ -74,6 +74,9 @@ class TermResult(Detail):
     term_id: str
     logical_name: str
     physical_name: str
+    code_name: str | None
+    code_style: CodeStyle
+    ready_for_code_naming: bool
     domain_id: str
     domain: Detail
     words: list[Detail]
@@ -90,6 +93,9 @@ class Resolution(BaseModel):
     reason: str
     mapping_status: str
     ready_for_generation: bool
+    ready_for_code_naming: bool = False
+    term: TermResult | None = Field(default=None, exclude_if=lambda value: value is None)
+    terms: list[TermResult] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Violation(BaseModel):
@@ -115,6 +121,7 @@ TOOLS = {
     "get_term": (TermQuery, Envelope[TermResult], "용어 ID의 순서 있는 단어 구성과 연결 도메인 및 대상 매핑을 조회합니다."),
     "get_domain": (DomainQuery, Envelope[DomainResult], "도메인 ID의 논리 제약과 DBMS별 물리 타입을 조회합니다."),
     "resolve_terms": (Resolve, Envelope[list[Resolution]], "여러 논리명을 등록 용어, 동의어 또는 조합 후보로 해석합니다."),
+    "resolve_code_names": (ResolveCodeNames, Envelope[list[Resolution]], "camelCase, PascalCase 또는 snake_case 이름에서 등록 표준용어를 역조회합니다."),
     "validate_schema": (Validate, Envelope[ValidationResult], "구조화 컬럼 또는 PostgreSQL CREATE TABLE의 컬럼명과 물리 타입을 사전 기준으로 검증합니다."),
 }
 
@@ -129,12 +136,14 @@ def run(name, request):
         elif name == "search_dictionary":
             result = search(db, **request.model_dump(exclude={"expected_revision"}))
         elif name == "get_term":
-            result = term_detail(record(db, "terms", request.term_id), target)
+            result = term_detail(record(db, "terms", request.term_id), target, request.code_style)
         elif name == "get_domain":
             domain = record(db, "domains", request.domain_id)
             result = {**snapshot(domain), "domain_id": domain.id, **mapping_for(domain, target)}
         elif name == "resolve_terms":
-            result = resolve(db, policy, request.logical_names, target)
+            result = resolve(db, policy, request.logical_names, target, request.code_style)
+        elif name == "resolve_code_names":
+            result = resolve_code_names(db, request.code_names, target, request.code_style)
         else:
             if request.ddl is not None:
                 columns = extract_columns(request.ddl)

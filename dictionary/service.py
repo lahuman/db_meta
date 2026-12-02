@@ -216,6 +216,8 @@ def search(db, kind, q, status, page, page_size, sort, descending):
         item = {"kind": group, **snapshot(row), "matched_synonyms": alias, "matched_by": "STANDARD" if direct else "ALIAS"}
         if group == "terms":
             item["postgresql_type"] = mapping_for(row.domain, "postgresql").get("physical_type")
+            item["code_name"] = format_code_name(row.physical_name, "lowerCamel")
+            item["code_style"] = "lowerCamel"
         items.append(item)
     return {"items": items, "page": page, "page_size": page_size, "total": len(rows), "next_page": page + 1 if end < len(rows) else None,
             "alias_status": "AMBIGUOUS" if len(alias_targets) > 1 else None, "alias_targets": alias_targets}
@@ -243,16 +245,29 @@ def mapping_for(domain, target):
     return result
 
 
-def term_detail(row, target):
+def format_code_name(physical_name, style):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*", physical_name):
+        return None
+    parts = physical_name.lower().split("_")
+    if style == "snake":
+        return "_".join(parts)
+    pascal = "".join(part.capitalize() for part in parts)
+    return pascal if style == "upperCamel" else pascal[0].lower() + pascal[1:]
+
+
+def term_detail(row, target, code_style="lowerCamel"):
     mapping = mapping_for(row.domain, target)
     replacement = {"term_id": row.replacement_term_id} if row.replacement_term_id else None
+    code_name = format_code_name(row.physical_name, code_style)
     return {**snapshot(row), "term_id": row.id, "logical_name": row.name,
+            "code_name": code_name, "code_style": code_style,
+            "ready_for_code_naming": row.status == "ACTIVE" and code_name is not None,
             "words": [{"word_id": link.word_id, "position": link.position, **snapshot(link.word)} for link in row.words],
             "domain": snapshot(row.domain), "replacement": replacement, **mapping,
             "ready_for_generation": row.status == "ACTIVE" and mapping["mapping_status"] == "SUPPORTED"}
 
 
-def resolve(db, policy, names, target):
+def resolve(db, policy, names, target, code_style="lowerCamel"):
     normalized = [normalize(name) for name in names]
     keys = [lookup_digest(name) for name in normalized]
     matches = {}
@@ -277,11 +292,12 @@ def resolve(db, policy, names, target):
                 break
         if found:
             if len(found) == 1:
-                detail = term_detail(found[0], target)
+                detail = term_detail(found[0], target, code_style)
                 results.append({"input": name, "status": status, "reason": status, "term": detail,
-                                "ready_for_generation": detail["ready_for_generation"], "mapping_status": detail["mapping_status"]})
+                                "ready_for_generation": detail["ready_for_generation"], "mapping_status": detail["mapping_status"],
+                                "ready_for_code_naming": detail["ready_for_code_naming"]})
             else:
-                results.append({"input": name, "status": "AMBIGUOUS", "reason": status, "terms": [term_detail(term, target) for term in found],
+                results.append({"input": name, "status": "AMBIGUOUS", "reason": status, "terms": [term_detail(term, target, code_style) for term in found],
                                 "ready_for_generation": False, "mapping_status": "NOT_APPLICABLE"})
             continue
         words = decomposition_words(db, compact)
@@ -322,6 +338,51 @@ def resolve(db, policy, names, target):
                         "reason": "FORBIDDEN_ALIAS" if blocked else "WORD_DECOMPOSITION" if paths else "UNREGISTERED_SEGMENT",
                         "candidates": candidates, "unmatched": compact[max(reached):] if not paths else "",
                         "forbidden_aliases": blocked, "allowed": not blocked, "ready_for_generation": False, "mapping_status": "NOT_APPLICABLE"})
+    return results
+
+
+def resolve_code_names(db, names, target, code_style):
+    normalized = [unicodedata.normalize("NFKC", name) for name in names]
+    keys = {name.lower().replace("_", "") for name in normalized if format_code_name(name, "snake") is not None}
+    grouped = {}
+    if keys:
+        terms = db.scalars(select(Term).where(
+            Term.status.in_(("ACTIVE", "DEPRECATED")),
+            func.lower(func.replace(Term.physical_name, "_", "")).in_(keys),
+        ).order_by(Term.name, Term.id))
+        for term in terms:
+            if format_code_name(term.physical_name, "snake") is not None:
+                grouped.setdefault(term.physical_name.lower().replace("_", ""), []).append(term)
+
+    results = []
+    for name, identifier in zip(names, normalized, strict=True):
+        found = []
+        reason = "UNREGISTERED_CODE_NAME"
+        if format_code_name(identifier, "snake") is not None:
+            candidates = grouped.get(identifier.lower().replace("_", ""), [])
+            if "_" in identifier:
+                found = [term for term in candidates if term.physical_name.lower() == identifier.lower()]
+                reason = "PHYSICAL_NAME"
+            else:
+                found = [term for term in candidates if identifier in {
+                    format_code_name(term.physical_name, "lowerCamel"), format_code_name(term.physical_name, "upperCamel"),
+                }]
+                reason = "CODE_NAME"
+                if not found:
+                    found = candidates
+                    reason = "NORMALIZED_CODE_NAME"
+        found = [term for term in found if term.status == "ACTIVE"] or found
+        result = {"input": name, "status": "NOT_FOUND", "reason": "UNREGISTERED_CODE_NAME",
+                  "mapping_status": "NOT_APPLICABLE", "ready_for_generation": False, "ready_for_code_naming": False}
+        if len(found) == 1:
+            detail = term_detail(found[0], target, code_style)
+            status = "ALIAS_MATCH" if reason == "NORMALIZED_CODE_NAME" else "EXACT_MATCH"
+            result.update(status=status if found[0].status == "ACTIVE" else "DEPRECATED", reason=reason,
+                          term=detail, mapping_status=detail["mapping_status"], ready_for_generation=detail["ready_for_generation"],
+                          ready_for_code_naming=detail["ready_for_code_naming"])
+        elif found:
+            result.update(status="AMBIGUOUS", reason=reason, terms=[term_detail(term, target, code_style) for term in found])
+        results.append(result)
     return results
 
 

@@ -207,7 +207,10 @@ def test_real_mcp_sdk_and_revision(admin, url):
                     initial = await session.initialize()
                     assert initial.protocolVersion == "2025-11-25"
                     listing = await session.list_tools()
-                    assert {tool.name for tool in listing.tools} == {"get_standard_policy", "search_dictionary", "get_term", "get_domain", "resolve_terms", "validate_schema"}
+                    assert {tool.name for tool in listing.tools} == {
+                        "get_standard_policy", "search_dictionary", "get_term", "get_domain",
+                        "resolve_terms", "resolve_code_names", "validate_schema",
+                    }
                     assert all(tool.inputSchema and tool.outputSchema and tool.annotations.readOnlyHint for tool in listing.tools)
 
                     async def call(name, arguments=None):
@@ -306,6 +309,7 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
     domains = {row["name"]: row for row in public["domains"]}
     terms = {row["name"]: row for row in public["terms"]}
     word_ids = {}
+    registered = {}
     for name in ("API명", "API사용여부", "API설명"):
         data = dict(terms[name])
         domain = insert(admin, "domains", domains[data.pop("domain")] | provenance)
@@ -317,7 +321,19 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
                         Word.abbreviation == abbr, Word.name == words[abbr]["name"], Word.status == "ACTIVE",
                     ))
                 word_ids[abbr] = existing or insert(admin, "words", words[abbr] | provenance)["id"]
-        insert(admin, "terms", data | provenance | {"domain_id": domain["id"], "word_ids": [word_ids[abbr] for abbr in parts]})
+        registered[name] = insert(admin, "terms", data | provenance | {
+            "domain_id": domain["id"], "word_ids": [word_ids[abbr] for abbr in parts],
+        })
+
+    alternate_word = insert(admin, "words", word("코드이름충돌", "apinm"))
+    alternate_domain = insert(admin, "domains", {
+        "name": "코드이름검사용", "definition": "코드 이름 검사용", "logical_type": "STRING",
+        "length": 10, "length_unit": "CHAR", "status": "ACTIVE",
+    })
+    alternate = insert(admin, "terms", {
+        "name": alternate_word["name"], "physical_name": "apinm", "definition": "코드 이름 검사용",
+        "domain_id": alternate_domain["id"], "word_ids": [alternate_word["id"]], "status": "ACTIVE",
+    })
 
     ddl = (Path(__file__).resolve().parents[1] / "examples" / "api_registry_example.sql").read_text(encoding="utf-8")
     columns = [
@@ -333,7 +349,42 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     policy = await session.call_tool("get_standard_policy")
-                    args = {"expected_revision": policy.structuredContent["dictionary_revision"]}
+                    revision = policy.structuredContent["dictionary_revision"]
+                    args = {"expected_revision": revision}
+
+                    async def lookup(tool, inputs):
+                        response = await session.call_tool(tool, {**args, **inputs})
+                        assert not response.isError, response.content
+                        assert response.structuredContent["dictionary_revision"] == revision
+                        return response.structuredContent["result"]
+
+                    logical_name = "API사용여부"
+                    term_id = registered[logical_name]["id"]
+                    matches = await lookup("search_dictionary", {"kind": "terms", "q": logical_name})
+                    search_term = next(item for item in matches["items"] if item["id"] == term_id)
+                    assert (search_term["physical_name"], search_term["code_name"]) == ("api_use_yn", "apiUseYn")
+                    forward, = await lookup("resolve_terms", {"logical_names": [logical_name]})
+                    assert forward["status"] == "EXACT_MATCH" and forward["ready_for_code_naming"]
+                    term = forward["term"]
+                    assert (term["term_id"], term["physical_name"], term["code_name"]) == (term_id, "api_use_yn", "apiUseYn")
+                    detail = await lookup("get_term", {"term_id": term_id, "code_style": "upperCamel"})
+                    assert (detail["physical_name"], detail["code_name"], detail["code_style"]) == ("api_use_yn", "ApiUseYn", "upperCamel")
+                    reverse = await lookup("resolve_code_names", {
+                        "code_names": [term["code_name"], detail["code_name"], term["physical_name"], "noSuchName"],
+                    })
+                    for match in reverse[:3]:
+                        assert match["status"] == "EXACT_MATCH" and match["ready_for_code_naming"]
+                        assert (match["term"]["term_id"], match["term"]["logical_name"]) == (term_id, logical_name)
+                    assert reverse[3]["status"] == "NOT_FOUND"
+                    exact, ambiguous, no_mapping = await lookup("resolve_code_names", {"code_names": ["apiNm", "APINM", "apinm"]})
+                    assert exact["term"]["term_id"] == registered["API명"]["id"]
+                    assert ambiguous["status"] == "AMBIGUOUS" and not ambiguous["ready_for_code_naming"]
+                    assert {item["term_id"] for item in ambiguous["terms"]} == {registered["API명"]["id"], alternate["id"]}
+                    assert no_mapping["term"]["term_id"] == alternate["id"]
+                    assert no_mapping["ready_for_code_naming"] and not no_mapping["ready_for_generation"]
+                    mismatch = await session.call_tool("resolve_code_names", {"expected_revision": revision - 1, "code_names": [term["code_name"]]})
+                    assert mismatch.isError and json.loads(mismatch.content[0].text)["code"] == "REVISION_MISMATCH"
+
                     table = {"name": "api_registry_example", "columns": columns}
                     for submitted, equivalent, status in (
                         (ddl, columns, "PASS"),
@@ -344,7 +395,11 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
                         structured = await session.call_tool("validate_schema", {**args, "tables": [{**table, "columns": equivalent}]})
                         assert not parsed.isError and not structured.isError, (parsed.content, structured.content)
                         assert parsed.structuredContent == structured.structuredContent
-                        assert parsed.structuredContent["result"]["status"] == status
+                        assert parsed.structuredContent["dictionary_revision"] == revision
+                        result = parsed.structuredContent["result"]
+                        assert result["status"] == status
+                        assert any(item["term_id"] == term_id and item["physical_name"] == term["physical_name"]
+                                   and item["physical_type"] == "char(1)" for item in result["applied"])
                     for invalid, code in (
                         ("CREATE TABLE incomplete (", "INVALID_DDL"),
                         (ddl + "\nSELECT 1;", "UNSUPPORTED_DDL"),
