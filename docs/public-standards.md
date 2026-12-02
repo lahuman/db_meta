@@ -21,6 +21,12 @@ python scripts/prepare_public_seed.py <원본.xlsx> dictionary/data/public-stand
 
 검증한 원본 XLSX의 SHA-256은 `185fe34299e1ed8ccf02837bbe80b23cc21e76f109002c9ef1ab9d83fb3d8b12`입니다.
 
+## 2020년 12월 고시와의 관계
+
+행정안전부고시 제2020-66호가 추가한 단어 144개, 도메인 49개, 용어 197개를 2025년 11월 원본과 대조했습니다. 이 중 현행 정식명에 포함된 항목은 단어 143개, 도메인 49개, 용어 195개입니다. [2020년 개정 공고](https://www.mois.go.kr/frt/bbs/type001/commonSelectBoardArticle.do?bbsId=BBSMSTR_000000000440&nttId=88228) · [2025년 11월 원본](https://www.data.go.kr/bbs/rcr/selectRecsroom.do?Std=PDTY04&atchFileId=FILE_000000003554427&originId=PDS_0000000001253)
+
+2025년 원본은 단어 `법정리`와 용어 `법정리명`, `법정읍면동명`을 폐기로 분류합니다. 두 옛 용어명은 각각 현행 표준용어 `법정동리명`, `법정동읍면동명`의 동의어로 조회됩니다.
+
 ## 후속 개정판
 
 공식 XLSX의 **현행 전체 목록**을 JSON으로 변환합니다. `--counts`에는 공고에 나온 현행 용어·단어·도메인의 총 건수를 순서대로 입력합니다. 변환기는 시트 번호와 건수를 비교하고 원본 SHA-256을 JSON에 기록합니다.

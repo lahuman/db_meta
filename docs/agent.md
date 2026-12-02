@@ -20,7 +20,7 @@ codex mcp add data_standards --url http://localhost:8000/mcp --bearer-token-env-
 
 | 도구 | 핵심 입력 | 결과 |
 | --- | --- | --- |
-| `get_standard_policy` | 선택 `target_dbms` | 규칙, 지원 범위, 에이전트 가이드 |
+| `get_standard_policy` | 선택 `target_dbms` | 규칙, 저장된 매핑의 DBMS(`stored_dbms`), 자동 검증 대상(`validated_dbms`), 에이전트 가이드 |
 | `search_dictionary` | `kind`, `q`, `status`, `page`, `page_size` | 표준과 동의어 검색 결과, 용어의 DB 물리명과 기본 코드 이름, 중의성, 다음 페이지 |
 | `get_term` | `term_id`, 선택 `target_dbms`, `code_style` | 정식명, DB 물리명, 코드 이름, 순서가 있는 단어, 도메인과 매핑 |
 | `get_domain` | `domain_id`, 선택 `target_dbms` | 논리 제약과 저장된 매핑, 선택된 물리 타입 |

@@ -1,9 +1,11 @@
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 
 from dictionary.contracts import CodeStyle, DomainQuery, Resolve, ResolveCodeNames, Search, Target, TermQuery, Validate
 from dictionary.ddl import extract_columns
+from dictionary.models import Mapping
 from dictionary.service import dictionary, envelope, mapping_for, record, resolve, resolve_code_names, search, snapshot, term_detail, validate
 
 
@@ -46,6 +48,7 @@ class PolicyResult(BaseModel):
     naming: Literal["lower", "upper"]
     target_dbms: str
     validated_dbms: list[str]
+    stored_dbms: list[str]
     mapping_storage: str
     identifier_bytes: int | None
     quote_uppercase: bool
@@ -131,6 +134,7 @@ def run(name, request):
         target = getattr(request, "target_dbms", "postgresql")
         if name == "get_standard_policy":
             result = {"naming": policy.naming, "target_dbms": target, "validated_dbms": ["postgresql"],
+                      "stored_dbms": list(db.scalars(select(Mapping.dbms).distinct().order_by(Mapping.dbms))),
                       "mapping_storage": "additional DBMS accepted", "identifier_bytes": 63 if target == "postgresql" else None,
                       "quote_uppercase": target == "postgresql" and policy.naming == "upper", "guide": GUIDE}
         elif name == "search_dictionary":

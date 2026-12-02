@@ -21,6 +21,8 @@ docker compose ps
 | 헬스체크 | [http://localhost:8000/health](http://localhost:8000/health) |
 | MCP Streamable HTTP | [http://localhost:8000/mcp](http://localhost:8000/mcp) |
 
+**표준도메인 → 수정 → DBMS별 매핑**에서 PostgreSQL, Oracle, MySQL과 다른 DBMS의 버전·물리 타입을 도메인마다 등록할 수 있습니다. **용어 찾기**에서 대상 DBMS를 선택하면 해당 물리 타입과 매핑 상태를 조회합니다. PostgreSQL은 `validate_schema` 자동 검증을 지원하며, Oracle과 MySQL 매핑은 `STORED_ONLY`로 조회됩니다.
+
 앱 시작 시 Alembic 마이그레이션과 최초 관리자 생성이 실행됩니다. 이후 컨테이너를 재시작해도 표준, 계정, 이력은 PostgreSQL 볼륨에 유지됩니다. 기존 관리자의 비밀번호는 `.env`의 초기 설정을 바꾸어도 재설정되지 않습니다.
 
 ## 로컬 개발과 테스트

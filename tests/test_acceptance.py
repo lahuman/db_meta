@@ -426,15 +426,31 @@ def test_deprecated_and_stored_mapping_are_unresolved(admin):
     a = insert(admin, "words", word("보존", "retain"))
     b = insert(admin, "words", word("이전", "legacy"))
     domain = insert(admin, "domains", {"name": "보존형", "definition": "보존 여부", "logical_type": "BOOLEAN",
-        "status": "ACTIVE", "mappings": [{"dbms": "mysql", "verified_version": "8.4", "physical_type": "tinyint(1)"}]})
+        "status": "ACTIVE", "mappings": [
+            {"dbms": "mysql", "verified_version": "8.4", "physical_type": "tinyint(1)"},
+            {"dbms": "oracle", "verified_version": "23ai", "physical_type": "boolean", "verification": "VERIFIED"},
+            {"dbms": "postgresql", "verified_version": "17", "physical_type": "boolean", "verification": "VERIFIED"},
+        ]})
     active = insert(admin, "terms", {"name": "보존", "physical_name": "retain", "definition": "현재", "domain_id": domain["id"],
         "word_ids": [a["id"]], "status": "ACTIVE"})
     previous = insert(admin, "terms", {"name": "이전", "physical_name": "legacy", "definition": "이전", "domain_id": domain["id"],
         "word_ids": [b["id"]], "status": "DEPRECATED", "replacement_term_id": active["id"]})
     results = admin.post("/api/v1/resolve", json={"logical_names": ["보존", "이전"], "target_dbms": "mysql"}).json()["result"]
     assert results[0]["status"] == "EXACT_MATCH" and results[0]["mapping_status"] == "STORED_ONLY"
+    assert results[0]["term"]["physical_type"] == "tinyint(1)"
     assert results[1]["status"] == "DEPRECATED" and results[1]["term"]["replacement"]["term_id"] == active["id"]
     assert not any(row["ready_for_generation"] for row in results)
+    policy = admin.get("/api/v1/policy").json()
+    assert {"mysql", "oracle", "postgresql"} <= set(policy["result"]["stored_dbms"])
+    assert policy["result"]["validated_dbms"] == ["postgresql"]
+    mappings = admin.get(f"/api/v1/records/domains/{domain['id']}").json()["result"]["mappings"]
+    assert {mapping["dbms"] for mapping in mappings} == {"mysql", "oracle", "postgresql"}
+    for target, status, physical_type in [("oracle", "STORED_ONLY", "boolean"), ("postgresql", "SUPPORTED", "boolean")]:
+        response = admin.post("/api/v1/resolve", json={"logical_names": ["보존"], "target_dbms": target,
+                                                       "expected_revision": policy["dictionary_revision"]}).json()
+        result, = response["result"]
+        assert result["mapping_status"] == status and result["term"]["physical_type"] == physical_type
+        assert result["ready_for_generation"] == (target == "postgresql")
     col = {"term_id": previous["id"], "physical_name": "legacy", "physical_type": "boolean"}
     assert admin.post("/api/v1/validate", json={"columns": [col]}).json()["result"]["violations"][0]["rule_code"] == "INACTIVE_TERM"
 

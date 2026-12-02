@@ -14,11 +14,17 @@ import "./style.css"
 import { Label } from "./components/ui/label"
 
 type Kind = "terms" | "words" | "domains"
+type DomainMapping = {
+  dbms: string; verified_version: string; physical_type: string;
+  length?: number | null; precision?: number | null; scale?: number | null;
+  verification: "VERIFIED" | "CONDITIONAL" | "UNVERIFIED"; conditions: string;
+}
 type Item = {
   id: string; kind?: Kind; name: string; definition: string; status: string; source: string;
   record_version: number; physical_name?: string; abbreviation?: string; english_name?: string;
   postgresql_type?: string; logical_type?: string; domain_id?: string; word_ids?: string[];
   synonyms?: string[]; matched_synonyms?: string[]; matched_by?: string; usage_notes?: string;
+  mappings?: DomainMapping[];
   referenced_terms?: Item[]; [key: string]: unknown
 }
 type Envelope<T> = { dictionary_revision: number; result: T }
@@ -32,6 +38,10 @@ const kinds: Record<Kind, string> = { terms: "표준용어", words: "표준단�
 const kindIcons = { terms: BookOpen, words: Layers3, domains: Database }
 const sourceNames: Record<string, string> = { MOIS_2025_11: "행정안전부", INTERNAL: "내부 표준", DEMO: "데모" }
 const states: Record<string, string> = { ACTIVE: "사용 중", DRAFT: "초안", DEPRECATED: "사용 중지" }
+const dbmsNames: Record<string, string> = { postgresql: "PostgreSQL", oracle: "Oracle", mysql: "MySQL" }
+const verificationNames: Record<DomainMapping["verification"], string> = {
+  UNVERIFIED: "미검증", VERIFIED: "검증됨", CONDITIONAL: "조건부",
+}
 const nav = [
   ["search", "통합검색", Search], ["terms", kinds.terms, BookOpen], ["words", kinds.words, Layers3],
   ["domains", kinds.domains, Database], ["resolve", "용어 찾기", CircleHelp],
@@ -179,6 +189,39 @@ const extras: Record<Kind, string[]> = {
 }
 const mappingTypes = ["STRING", "INTEGER", "DECIMAL", "BOOLEAN", "DATE", "LOCAL_DATETIME", "INSTANT"]
 
+function DomainMappings({ mappings, onChange }: { mappings: DomainMapping[]; onChange: (mappings: DomainMapping[]) => void }) {
+  return <section aria-label="DBMS별 매핑" className="domain-mappings">
+    <div className="section-head"><h3>DBMS별 매핑</h3><button type="button" disabled={mappings.length >= 30}
+      onClick={() => onChange([...mappings, { dbms: "", physical_type: "", verified_version: "", verification: "UNVERIFIED", conditions: "" }])}>매핑 추가</button></div>
+    <datalist id="mapping-dbms-options">{Object.entries(dbmsNames).map(([key, label]) => <option key={key} value={key} label={label} />)}</datalist>
+    {mappings.map((mapping, index) => {
+      const id = `domain-mapping-${index}`
+      function update(patch: Partial<DomainMapping>) { onChange(mappings.map((row, position) => position === index ? { ...row, ...patch } : row)) }
+      return <fieldset key={id} className="domain-mapping">
+        <legend>{(dbmsNames[mapping.dbms] ?? mapping.dbms) || "새 매핑"}</legend>
+        <div className="grid">
+          <Field name={`${id}-dbms`} label="DBMS"><input id={`${id}-dbms`} list="mapping-dbms-options" required pattern="[a-z][a-z0-9_]*"
+            value={mapping.dbms} onChange={event => update({ dbms: event.target.value.toLowerCase() })} /></Field>
+          <Field name={`${id}-version`} label="DBMS 버전"><input id={`${id}-version`} required value={mapping.verified_version}
+            onChange={event => update({ verified_version: event.target.value })} /></Field>
+          <Field name={`${id}-type`} label="물리 타입"><input id={`${id}-type`} required maxLength={200} value={mapping.physical_type}
+            onChange={event => update({ physical_type: event.target.value })} /></Field>
+          <Field name={`${id}-verification`} label="검증 상태"><select id={`${id}-verification`} value={mapping.verification}
+            onChange={event => update({ verification: event.target.value as DomainMapping["verification"] })}>
+            {Object.entries(verificationNames).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></Field>
+        </div>
+        <div className="grid">{([["length", "길이", 1], ["precision", "정밀도", 0], ["scale", "소수 자릿수", 0]] as const).map(([field, label, min]) =>
+          <Field key={field} name={`${id}-${field}`} label={label}><input id={`${id}-${field}`} type="number" min={min} value={mapping[field] ?? ""}
+            onChange={event => update({ [field]: event.target.value === "" ? null : event.target.valueAsNumber })} /></Field>)}</div>
+        <Field name={`${id}-conditions`} label="적용 조건"><input id={`${id}-conditions`} value={mapping.conditions}
+          onChange={event => update({ conditions: event.target.value })} /></Field>
+        <button type="button" onClick={() => onChange(mappings.filter((_, position) => position !== index))}>매핑 제거</button>
+      </fieldset>
+    })}
+  </section>
+}
+
 function Editor({ item, kind, admin, close, onRevision }: { item?: Item; kind: Kind; admin: boolean; close: () => void; onRevision: (n: number) => void }) {
   const section = useRef<HTMLElement>(null)
   const [editing, setEditing] = useState(!item)
@@ -216,7 +259,7 @@ function Editor({ item, kind, admin, close, onRevision }: { item?: Item; kind: K
     setError(""); setBusy(true)
     try {
       const parsed = { ...data }
-      for (const key of ["forbidden_aliases", "mappings"]) if (typeof parsed[key] === "string") parsed[key] = JSON.parse(parsed[key] as string)
+      if (typeof parsed.forbidden_aliases === "string") parsed.forbidden_aliases = JSON.parse(parsed.forbidden_aliases)
       if (parsed.replacement_term_id === "") parsed.replacement_term_id = null
       const response = await api<Envelope<Preview>>("/changes" + (preview ? "/preview" : ""), "POST", {
         changes: [{ kind, data: parsed, ...(item ? { id: item.id, record_version: item.record_version } : {}) }],
@@ -231,6 +274,8 @@ function Editor({ item, kind, admin, close, onRevision }: { item?: Item; kind: K
     {!editing && item ? <>
       <p>{item.definition}</p><Status value={item.status} />
       {item.referenced_terms && <p>참조 용어 · {item.referenced_terms.map(term => term.name).join(", ") || "없음"}</p>}
+      {kind === "domains" && <><h3>DBMS별 매핑</h3>{item.mappings?.length ? <ul>{item.mappings.map(mapping =>
+        <li key={mapping.dbms}>{dbmsNames[mapping.dbms] ?? mapping.dbms} {mapping.verified_version} · <code>{mapping.physical_type}</code> · {verificationNames[mapping.verification]}</li>)}</ul> : <p>등록된 매핑이 없습니다.</p>}</>}
       <details><summary>상세 속성</summary><Json value={item} /></details>
       {admin && <Button variant="primary" label="수정" onClick={() => setEditing(true)} />}
     </> : <form onSubmit={event => { event.preventDefault(); void save(true) }}>
@@ -256,8 +301,7 @@ function Editor({ item, kind, admin, close, onRevision }: { item?: Item; kind: K
         {text("length", "길이", "number")}{select("length_unit", "길이 단위", { "": "미지정", CHAR: "문자", BYTE: "바이트" })}
         {text("precision", "정밀도", "number")}{text("scale", "소수 자릿수", "number")}
       </div>{lines("allowed_values", "허용값 (한 줄에 하나)")}{text("format_description", "형식 설명")}
-        {jsonField("mappings", "DBMS 매핑 (JSON 배열)", [])}
-        <details><summary>매핑 입력 예시</summary><Json value={[{ dbms: "postgresql", verified_version: "17", physical_type: "varchar(20)", length: 20, verification: "VERIFIED", conditions: "" }]} /></details>
+        <DomainMappings mappings={(data.mappings as DomainMapping[] | undefined) ?? []} onChange={mappings => set("mappings", mappings)} />
       </>}
       <Field name="reason" label="변경 사유"><input id="reason" required value={reason} onChange={event => { setReason(event.target.value); setStaged(undefined) }} /></Field>
       {error && <div role="alert" className="error">{error}</div>}
@@ -273,9 +317,17 @@ function ToolScreen({ screen, revision }: { screen: "resolve" | "validate"; revi
   const resolve = screen === "resolve"
   const [input, setInput] = useState("")
   const [target, setTarget] = useState("postgresql")
+  const [storedDbms, setStoredDbms] = useState<string[]>([])
   const [result, setResult] = useState<Envelope<unknown>>()
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    api<Envelope<{ stored_dbms: string[] }>>("/policy").then(response => {
+      if (!cancelled) setStoredDbms(response.result.stored_dbms ?? [])
+    }).catch(() => { if (!cancelled) setStoredDbms([]) })
+    return () => { cancelled = true }
+  }, [revision])
   async function submit(event: FormEvent) {
     event.preventDefault(); setError(""); setResult(undefined); setBusy(true)
     try {
@@ -286,7 +338,10 @@ function ToolScreen({ screen, revision }: { screen: "resolve" | "validate"; revi
   return <section className="panel editor">
     <h2>{resolve ? "논리명 해석" : "컬럼 정의 검증"}</h2>
     <form onSubmit={submit}>
-      <Field name="target" label="대상 DBMS"><input id="target" required value={target} onChange={e => setTarget(e.target.value)} /></Field>
+      <Field name="target" label="대상 DBMS"><input id="target" list="target-dbms-options" required pattern="[a-z][a-z0-9_]*" maxLength={40}
+        value={target} onChange={e => { setTarget(e.target.value.toLowerCase()); setResult(undefined) }} /></Field>
+      <datalist id="target-dbms-options">{[...new Set([...Object.keys(dbmsNames), ...storedDbms])].map(dbms =>
+        <option key={dbms} value={dbms} label={dbmsNames[dbms] ?? dbms} />)}</datalist>
       <Field name="tool-input" label={resolve ? "한글 논리명 (한 줄에 하나)" : "구조화 컬럼 정의 (JSON)"}>
         <textarea id="tool-input" rows={6} required placeholder={resolve ? "고객번호\n주문금액" : '{"columns":[{"logical_name":"고객번호","physical_name":"cust_no","physical_type":"varchar(20)"}]}'} value={input} onChange={e => setInput(e.target.value)} />
       </Field>

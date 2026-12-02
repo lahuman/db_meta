@@ -91,6 +91,9 @@ input, select, textarea { min-height: 37px; padding: 7px 9px; border: 1px solid 
 input:not([type="checkbox"]), textarea, .field select { width: 100%; }
 textarea { resize: vertical; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0 12px; }
+.domain-mappings { margin-block: 16px; }
+.domain-mapping { min-width: 0; border: 1px solid var(--line); border-radius: 8px; margin-top: 10px; padding: 12px; }
+.domain-mapping legend { color: #39435b; font-weight: 650; padding-inline: 6px; }
 .check { display: flex; align-items: center; gap: 6px; margin-bottom: 12px; }
 .check input { min-height: unset; }
 .inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
