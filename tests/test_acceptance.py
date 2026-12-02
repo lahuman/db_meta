@@ -179,13 +179,26 @@ def test_viewer_csrf_token_expiry_and_revocation(admin, url):
         assert reader.get("/api/v1/search").status_code == 200
         assert edit(reader, "words", word("금지", "blocked")).status_code == 403
         assert reader.post("/api/v1/tokens", json={"label": "csrf"}, headers={"Origin": "http://untrusted.invalid"}).status_code == 403
+        durations = [({}, 24), ({"hours": 2}, 2)]
+        durations.extend(({"expires_in_days": days}, days * 24) for days in (1, 7, 30, 365))
+        for payload, hours in durations:
+            before = int(time.time())
+            response = reader.post("/api/v1/tokens", json={"label": "기간 검증", **payload})
+            assert response.status_code == 201
+            assert before + hours * 3600 <= response.json()["expires_at"] <= int(time.time()) + hours * 3600
+        for invalid in (2, True, "1"):
+            assert reader.post("/api/v1/tokens", json={"label": "잘못된 기간", "expires_in_days": invalid}).status_code == 422
+        assert reader.post("/api/v1/tokens", json={"label": "중복 기간", "hours": 2, "expires_in_days": None}).status_code == 422
         token = reader.post("/api/v1/tokens", json={"label": "expire"}).json()
         bearer = {"authorization": "Bearer " + token["token"]}
         assert httpx.post(url + "/api/v1/changes", headers=bearer, json={"reason": "test"}).status_code == 401
         with Session.begin() as db:
             db.get(Credential, digest(token["token"])).expires_at = 1
         assert httpx.post(url + "/mcp", headers=bearer).status_code == 401
-        token = reader.post("/api/v1/tokens", json={"label": "revoke"}).json()
+        token = reader.post("/api/v1/tokens", json={"label": "revoke", "expires_in_days": None}).json()
+        assert token["expires_at"] is None
+        assert any(row["id"] == token["id"] and row["expires_at"] is None and not row["revoked"]
+                   for row in reader.get("/api/v1/tokens").json())
         assert reader.delete("/api/v1/tokens/" + token["id"]).status_code == 200
         assert httpx.post(url + "/mcp", headers={"authorization": "Bearer " + token["token"]}).status_code == 401
         assert admin.patch("/api/v1/users/reader", json={"role": "ADMIN"}).status_code == 200
@@ -198,7 +211,9 @@ def test_real_mcp_sdk_and_revision(admin, url):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
-    token = admin.post("/api/v1/tokens", json={"label": "SDK"}).json()["token"]
+    issued = admin.post("/api/v1/tokens", json={"label": "SDK", "expires_in_days": None}).json()
+    assert issued["expires_at"] is None
+    token = issued["token"]
 
     async def exercise():
         async with httpx.AsyncClient(headers={"authorization": "Bearer " + token}) as client:

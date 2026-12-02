@@ -147,7 +147,7 @@ class Credential(Base):
     owner: Mapped[str] = mapped_column(ForeignKey("users.username"))
     scope: Mapped[str]
     label: Mapped[str]
-    expires_at: Mapped[int]
+    expires_at: Mapped[int | None]
     revoked: Mapped[bool] = mapped_column(default=False)
 
 

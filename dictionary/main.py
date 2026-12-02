@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from pydantic import Field, StringConstraints, ValidationError
+from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.routing import Route
@@ -139,6 +139,20 @@ class RoleInput(Input):
 class TokenInput(Input):
     label: str = Field(min_length=1, max_length=100)
     hours: int = Field(default=24, ge=1, le=720)
+    expires_in_days: Literal[1, 7, 30, 365] | None = Field(default=1, description="발급일 기준 일 수. null은 유효기간 없음")
+
+    @field_validator("expires_in_days", mode="before")
+    @classmethod
+    def check_day_type(cls, value):
+        if value is not None and type(value) is not int:
+            raise ValueError("유효기간은 정수 일 수 또는 null로 지정하세요.")
+        return value
+
+    @model_validator(mode="after")
+    def check_expiry(self):
+        if {"hours", "expires_in_days"} <= self.model_fields_set:
+            raise ValueError("hours와 expires_in_days 중 하나만 지정하세요.")
+        return self
 
 
 @app.post(API + "/login")
@@ -200,8 +214,13 @@ def update_role(username: str, data: RoleInput, actor: Admin):
 
 @app.post(API + "/tokens", status_code=201)
 def create_token(data: TokenInput, user: Viewer, response: Response):
+    lifetime = None
+    if "hours" in data.model_fields_set:
+        lifetime = data.hours * 3600
+    elif data.expires_in_days is not None:
+        lifetime = data.expires_in_days * 86400
     with Session.begin() as db:
-        raw, row = issue(db, user.username, "standards:read", data.label, data.hours * 3600)
+        raw, row = issue(db, user.username, "standards:read", data.label, lifetime)
     response.headers["Cache-Control"] = "no-store"
     return {"token": raw, "id": row.id, "scope": row.scope, "expires_at": row.expires_at}
 

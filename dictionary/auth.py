@@ -21,10 +21,10 @@ def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def issue(db, owner, scope, label, lifetime):
+def issue(db, owner, scope, label, lifetime: int | None):
     raw = secrets.token_urlsafe(32)
     row = Credential(id=str(uuid4()), digest=digest(raw), owner=owner, scope=scope,
-                     label=label, expires_at=int(time.time()) + lifetime)
+                     label=label, expires_at=None if lifetime is None else int(time.time()) + lifetime)
     db.add(row)
     return raw, row
 
@@ -34,7 +34,11 @@ def authenticate(raw, scope):
         return None
     with Session() as db:
         cred = db.get(Credential, digest(raw))
-        if cred is None or cred.scope != scope or cred.revoked or cred.expires_at <= time.time():
+        if cred is None or cred.scope != scope or cred.revoked:
+            return None
+        if cred.expires_at is None and scope != "standards:read":
+            return None
+        if cred.expires_at is not None and cred.expires_at <= time.time():
             return None
         return db.get(User, cred.owner)
 

@@ -35,7 +35,7 @@ type Item = {
 type Envelope<T> = { dictionary_revision: number; result: T }
 type Page = { items: Item[]; total: number; next_page: number | null; alias_status: string | null }
 type Session = { username: string; role: "ADMIN" | "VIEWER"; mcp_url: string }
-type Token = { id: string; label: string; revoked: boolean; expires_at: number }
+type Token = { id: string; label: string; revoked: boolean; expires_at: number | null }
 type Preview = { confirmation?: string; errors?: { line: number; message: string }[]; changes?: unknown; affected_terms?: unknown }
 type JsonObject = Record<string, unknown>
 
@@ -225,16 +225,49 @@ function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; a
 
 type MyDataDetailItem = Pick<Item, "name" | "organization" | "source" | "source_url" | "source_as_of" |
   "bundle_code" | "detail_organization" | "categories" | "members">
+type MyDataView = { detail: MyDataDetailItem; kind: MyDataKind; fromBundle?: boolean }
+
+function sameMyDataItem(left: MyDataMember, right: Pick<Item, "name" | "organization">) {
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, "")
+  return normalize(left.name) === normalize(right.name) && normalize(left.organization) === normalize(right.organization ?? "")
+}
+
+function RelatedMyDataBundles({ name, organization, revision, open }: {
+  name: string; organization: string; revision: number; open: (bundle: Item) => void;
+}) {
+  const [bundles, setBundles] = useState<Item[]>()
+  const [error, setError] = useState("")
+  useEffect(() => {
+    let cancelled = false
+    setBundles(undefined)
+    setError("")
+    all("mydata_bundles", { source: myDataSource, q: organization, revision }).then(candidates => {
+      if (!cancelled) setBundles(candidates.filter(bundle => bundle.members?.some(member => sameMyDataItem(member, { name, organization }))))
+    }).catch(err => { if (!cancelled) setError(String(err)) })
+    return () => { cancelled = true }
+  }, [name, organization, revision])
+
+  return <>
+    <h3>포함된 묶음정보{bundles ? ` ${bundles.length.toLocaleString("ko-KR")}건` : ""}</h3>
+    {error ? <div role="alert" className="error">{error}</div> : !bundles ? <p role="status">묶음정보를 불러오는 중…</p> :
+      bundles.length > 0 ? <div className="table-scroll mydata-members"><table aria-label="포함된 묶음정보">
+        <thead><tr><th scope="col">묶음정보 · 코드</th><th scope="col">이용기관</th></tr></thead>
+        <tbody>{bundles.map(bundle => <tr key={bundle.id}>
+          <td><button type="button" className="link" onClick={() => open(bundle)}>{bundle.name} <code>{bundle.bundle_code}</code></button></td>
+          <td>{bundle.organization}</td></tr>)}</tbody>
+      </table></div> : <p>이 항목이 포함된 공개 묶음정보가 없습니다.</p>}
+  </>
+}
 
 function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDataKind; revision: number; close: () => void }) {
   const section = useRef<HTMLElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const latestRequest = useRef(0)
-  const [personal, setPersonal] = useState<{ detail: MyDataDetailItem; fromBundle: boolean }>()
+  const [history, setHistory] = useState<MyDataView[]>([])
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
-  const detail = personal?.detail ?? item
-  const detailKind = personal ? "mydata_items" : kind
+  const { detail, kind: detailKind, fromBundle } = history.at(-1) ?? { detail: item, kind }
+  const previousKind = history.at(-2)?.kind ?? kind
   const bundle = detailKind === "mydata_bundles"
   const members = detail.members ?? []
   useEffect(() => {
@@ -246,17 +279,13 @@ function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDat
     const request = ++latestRequest.current
     setError("")
     setPending(true)
-    const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, "")
     try {
       const candidates = await all("mydata_items", { source: myDataSource, q: member.organization, revision })
       if (request !== latestRequest.current) return
-      const matches = candidates.filter(candidate => normalize(candidate.name) === normalize(member.name) &&
-        normalize(candidate.organization ?? "") === normalize(member.organization))
-      if (matches.length === 1) {
-        setPersonal({ detail: matches[0], fromBundle: false })
-      } else {
-        setPersonal({ detail: { ...member, source: item.source, source_url: item.source_url, source_as_of: item.source_as_of }, fromBundle: true })
-      }
+      const matches = candidates.filter(candidate => sameMyDataItem(member, candidate))
+      const catalogItem = matches.length === 1 ? matches[0] : undefined
+      const memberDetail = catalogItem ?? { ...member, source: detail.source, source_url: detail.source_url, source_as_of: detail.source_as_of }
+      setHistory(previous => [...previous, { detail: memberDetail, kind: "mydata_items", fromBundle: !catalogItem }])
     } catch (err) {
       if (request === latestRequest.current) setError(String(err))
     } finally {
@@ -264,9 +293,16 @@ function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDat
     }
   }
 
+  function goBack() {
+    latestRequest.current += 1
+    setError("")
+    setPending(false)
+    setHistory(previous => previous.slice(0, -1))
+  }
+
   return <section ref={section} className="panel editor" aria-label={myDataKinds[detailKind] + " 상세"}>
     <div className="section-head"><h2 ref={heading} tabIndex={-1}>{detail.name}</h2><div className="inline">
-      {personal && <button type="button" onClick={() => setPersonal(undefined)}>묶음정보로 돌아가기</button>}
+      {history.length > 0 && <button type="button" onClick={goBack}>{myDataKinds[previousKind]}로 돌아가기</button>}
       <button type="button" onClick={close}>닫기</button>
     </div></div>
     <dl className="grid mydata-summary">
@@ -275,7 +311,7 @@ function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDat
       {detail.detail_organization && detail.detail_organization !== detail.organization && <div><dt>상세 페이지 기관</dt><dd>{detail.detail_organization}</dd></div>}
       {!!detail.categories?.length && <div><dt>분류</dt><dd>{detail.categories.join(" / ")}</dd></div>}
       <div><dt>출처</dt><dd>{detail.source_url ? <a href={detail.source_url} target="_blank" rel="noreferrer">
-        {personal?.fromBundle ? "공공 마이데이터 묶음 상세" : "공공 마이데이터 공식 목록"}</a> : sourceNames[detail.source]}</dd></div>
+        {fromBundle ? "공공 마이데이터 묶음 상세" : "공공 마이데이터 공식 목록"}</a> : sourceNames[detail.source]}</dd></div>
       {detail.source_as_of && <div><dt>목록 기준일</dt><dd>{detail.source_as_of}</dd></div>}
     </dl>
     {pending && <p role="status">본인정보를 불러오는 중…</p>}
@@ -286,6 +322,8 @@ function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDat
         <tbody>{members.map((member, index) => <tr key={`${member.name}-${member.organization}-${index}`}>
           <td><button type="button" className="link" onClick={() => void openMember(member)}>{member.name}</button></td><td>{member.organization}</td></tr>)}</tbody>
       </table></div> : <p>공개된 구성 항목이 없습니다.</p>}</>}
+    {!bundle && detail.organization && <RelatedMyDataBundles key={JSON.stringify([detail.name, detail.organization])} name={detail.name}
+      organization={detail.organization} revision={revision} open={related => setHistory(previous => [...previous, { detail: related, kind: "mydata_bundles" }])} />}
   </section>
 }
 
@@ -596,16 +634,22 @@ function AgentScreen({ user, revision }: { user: Session; revision: number }) {
   const [guide, setGuide] = useState<string[]>([])
   const [raw, setRaw] = useState("")
   const [error, setError] = useState("")
+  const [now, setNow] = useState(Date.now)
   async function refresh() { setTokens(await api<Token[]>("/tokens")) }
   useEffect(() => {
     Promise.all([refresh(), api<Envelope<{ guide: string[] }>>("/policy").then(response => setGuide(response.result.guide))]).catch(err => setError(String(err)))
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
   }, [])
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
+    const duration = form.get("expires_in_days")
     setRaw(""); setError("")
     try {
-      const response = await api<{ token: string }>("/tokens", "POST", { label: form.get("label"), hours: Number(form.get("hours")) })
+      const response = await api<{ token: string }>("/tokens", "POST", {
+        label: form.get("label"), expires_in_days: duration === "never" ? null : Number(duration),
+      })
       setRaw(response.token); await refresh()
     } catch (err) { setError(String(err)) }
   }
@@ -615,12 +659,20 @@ function AgentScreen({ user, revision }: { user: Session; revision: number }) {
       <div className="inline"><code>{user.mcp_url}</code><CopyButton label="MCP 주소 복사" value={user.mcp_url} /></div>
       <form className="inline form-row" onSubmit={create}>
         <Field name="token-label" label="토큰 이름"><input id="token-label" name="label" required /></Field>
-        <Field name="token-hours" label="유효 시간"><input id="token-hours" name="hours" type="number" min="1" max="720" defaultValue="24" required /></Field>
+        <Field name="token-expiry" label="유효기간"><select id="token-expiry" name="expires_in_days" defaultValue="1">
+          {[1, 7, 30, 365].map(days => <option key={days} value={days}>{days}일</option>)}
+          <option value="never">유효기간 없음</option>
+        </select></Field>
         <button className="primary">토큰 발급</button>
       </form>
       {raw && <div className="preview"><p>발급된 토큰은 이 화면에서 한 번 표시됩니다.</p><code className="wrap">{raw}</code><CopyButton label="토큰 복사" value={raw} /></div>}
-      {!!tokens.length && <ul className="token-list">{tokens.map(token => <li key={token.id}>{token.label} · {token.revoked ? "폐기됨" : new Date(token.expires_at * 1000).toLocaleString("ko-KR")}
-        {!token.revoked && <button onClick={() => { setRaw(""); api("/tokens/" + token.id, "DELETE").then(refresh).catch(err => setError(String(err))) }}>폐기</button>}</li>)}</ul>}
+      {!!tokens.length && <ul className="token-list">{tokens.map(token => {
+        const expires = token.expires_at === null ? null : new Date(token.expires_at * 1000)
+        const state = token.revoked ? "폐기됨" : expires && expires.getTime() <= now ? "만료됨" : "사용 중"
+        return <li key={token.id}>{token.label} · {state} · {expires ? <time dateTime={expires.toISOString()}>{expires.toLocaleString("ko-KR")}</time> : "유효기간 없음"}
+          {!token.revoked && <button type="button" onClick={() => { setRaw(""); api("/tokens/" + token.id, "DELETE").then(refresh).catch(err => setError(String(err))) }}>폐기</button>}
+        </li>
+      })}</ul>}
       {error && <div role="alert" className="error">{error}</div>}
       <h3>Codex 연결 설정 예시</h3><pre>{config}</pre><CopyButton label="연결 설정 복사" value={config} />
       <h3>에이전트 사용 지침</h3><ol>{guide.map(step => <li key={step}>{step}</li>)}</ol><CopyButton label="사용 지침 복사" value={guide.join("\n")} />
