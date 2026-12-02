@@ -56,6 +56,8 @@ nav button[aria-current="page"] { font-weight: 700; }
 .tabs button { min-height: 52px; color: var(--muted); border: 0; border-bottom: 2px solid transparent; border-radius: 0; }
 .tabs button.selected { color: var(--accent); border-bottom-color: var(--accent); font-weight: 700; }
 .toolbar { display: flex; gap: 12px; padding: 16px 20px; }
+.dictionary-toolbar { flex-wrap: wrap; }
+.dictionary-toolbar .search { min-width: min(100%, 240px); }
 .search { display: flex; align-items: center; gap: 9px; border: 1px solid #d4deed; border-radius: 9px; padding: 0 12px; max-width: 500px; flex: 1; color: var(--muted); background: #fff; }
 .search:focus-within { outline: 2px solid #4b72c9; }
 .search input { border: 0; outline: none; padding-inline: 0; min-width: 0; }
@@ -91,6 +93,11 @@ input, select, textarea { min-height: 37px; padding: 7px 9px; border: 1px solid 
 input:not([type="checkbox"]), textarea, .field select { width: 100%; }
 textarea { resize: vertical; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0 12px; }
+.mydata-summary { margin: 16px 0; gap: 12px; }
+.mydata-summary dt { color: var(--muted); font-size: 12px; font-weight: 650; }
+.mydata-summary dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.mydata-summary a { color: var(--accent); text-decoration: underline; }
+.mydata-members { margin-top: 10px; }
 .domain-mappings { margin-block: 16px; }
 .domain-mapping { min-width: 0; border: 1px solid var(--line); border-radius: 8px; margin-top: 10px; padding: 12px; }
 .domain-mapping legend { color: #39435b; font-weight: 650; padding-inline: 6px; }

@@ -14,17 +14,21 @@ import "./style.css"
 import { Label } from "./components/ui/label"
 
 type Kind = "terms" | "words" | "domains"
+type MyDataKind = "mydata_items" | "mydata_bundles"
+type SearchKind = Kind | MyDataKind
 type DomainMapping = {
   dbms: string; verified_version: string; physical_type: string;
   length?: number | null; precision?: number | null; scale?: number | null;
   verification: "VERIFIED" | "CONDITIONAL" | "UNVERIFIED"; conditions: string;
 }
 type Item = {
-  id: string; kind?: Kind; name: string; definition: string; status: string; source: string;
+  id: string; kind?: SearchKind; name: string; definition: string; status: string; source: string;
   record_version: number; physical_name?: string; abbreviation?: string; english_name?: string;
   postgresql_type?: string; logical_type?: string; domain_id?: string; word_ids?: string[];
   synonyms?: string[]; matched_synonyms?: string[]; matched_by?: string; usage_notes?: string;
   mappings?: DomainMapping[];
+  organization?: string; detail_organization?: string; bundle_code?: string; categories?: string[];
+  members?: { name: string; organization: string }[]; source_url?: string; source_as_of?: string;
   referenced_terms?: Item[]; [key: string]: unknown
 }
 type Envelope<T> = { dictionary_revision: number; result: T }
@@ -35,8 +39,13 @@ type Preview = { confirmation?: string; errors?: { line: number; message: string
 type JsonObject = Record<string, unknown>
 
 const kinds: Record<Kind, string> = { terms: "표준용어", words: "표준단어", domains: "표준도메인" }
-const kindIcons = { terms: BookOpen, words: Layers3, domains: Database }
-const sourceNames: Record<string, string> = { MOIS_2025_11: "행정안전부", INTERNAL: "내부 표준", DEMO: "데모" }
+const myDataKinds: Record<MyDataKind, string> = { mydata_items: "본인정보", mydata_bundles: "묶음정보" }
+const kindIcons = { terms: BookOpen, words: Layers3, domains: Database, mydata_items: BookOpen, mydata_bundles: Layers3 }
+const myDataSource = "PUBLIC_MYDATA"
+const searchSources: Record<string, string> = {
+  "": "전체 표준사전", MOIS_2025_11: "공공데이터 공통표준 (2025.11)", [myDataSource]: "공공 마이데이터", INTERNAL: "내부 표준", DEMO: "데모",
+}
+const sourceNames: Record<string, string> = { ...searchSources, MOIS_2025_11: "행정안전부" }
 const states: Record<string, string> = { ACTIVE: "사용 중", DRAFT: "초안", DEPRECATED: "사용 중지" }
 const dbmsNames: Record<string, string> = { postgresql: "PostgreSQL", oracle: "Oracle", mysql: "MySQL" }
 const verificationNames: Record<DomainMapping["verification"], string> = {
@@ -112,74 +121,128 @@ async function all(kind: Kind) {
 }
 
 function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; admin: boolean; revision: number; onRevision: (n: number) => void }) {
-  const [preferences, setPreferences] = useState<Record<string, { q: string; status: string; page: number; kind: Kind; sorting: SortingState }>>({})
-  const filters = preferences[screen] ?? { q: "", status: "", page: 1, kind: "terms", sorting: [] }
-  const { q, status, page, sorting } = filters
+  const [preferences, setPreferences] = useState<Record<string, { q: string; source: string; status: string; page: number; kind: SearchKind; sorting: SortingState }>>({})
+  const filters = preferences[screen] ?? { q: "", source: "", status: "", page: 1, kind: "terms", sorting: [] }
+  const { q, source, status, page, sorting } = filters
   const kind = screen === "search" ? filters.kind : screen as Kind
+  const isMyData = kind === "mydata_items" || kind === "mydata_bundles"
+  const kindChoices: Partial<Record<SearchKind, string>> = isMyData ? myDataKinds : kinds
   const sorted = sorting[0]
-  const sort = sorted?.id === "physical" ? ({ words: "abbreviation", terms: "physical_name", domains: "logical_type" })[kind] : sorted?.id ?? "name"
+  const sort = sorted?.id === "physical" && !isMyData ? ({ words: "abbreviation", terms: "physical_name", domains: "logical_type" })[kind] : sorted?.id ?? "name"
   const descending = sorted?.desc ?? false
   const [items, setItems] = useState<Page>()
   const [selection, setSelection] = useState<Item | "new">()
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
+  const detailRequest = useRef(0)
   function filter(patch: Partial<typeof filters>) { setPreferences(value => ({ ...value, [screen]: { ...filters, ...patch } })) }
+  function closeDetail() { detailRequest.current += 1; setSelection(undefined) }
   useEffect(() => {
     let cancelled = false
     setLoading(true); setError("")
     const params = new URLSearchParams({ kind, q, page: String(page), page_size: "15", sort, descending: String(descending) })
+    if (source) params.set("source", source)
     if (status) params.set("status", status)
     api<Envelope<Page>>("/search?" + params).then(result => {
       if (!cancelled) { setItems(result.result); onRevision(result.dictionary_revision) }
     }).catch(err => { if (!cancelled) setError(String(err)) }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [kind, q, page, status, sort, descending, revision, onRevision])
-  useEffect(() => setSelection(undefined), [screen, kind])
+  }, [kind, q, source, page, status, sort, descending, revision, onRevision])
+  useEffect(() => { detailRequest.current += 1; setSelection(undefined) }, [screen, kind, source])
 
   async function open(row: Item) {
-    try { setSelection((await api<Envelope<Item>>("/records/" + kind + "/" + row.id)).result) }
-    catch (err) { setError(String(err)) }
+    if (isMyData) { setSelection(row); return }
+    const request = ++detailRequest.current
+    try {
+      const detail = await api<Envelope<Item>>("/records/" + kind + "/" + row.id)
+      if (detailRequest.current === request) setSelection(detail.result)
+    } catch (err) { if (detailRequest.current === request) setError(String(err)) }
   }
 
+  const nameColumn: ColumnDef<Item> = { accessorKey: "name", header: isMyData ? "정보명" : "표준명",
+    cell: ({ row }) => <button className="link" onClick={() => void open(row.original)}>{row.original.name}</button> }
+  const sourceColumn: ColumnDef<Item> = { accessorKey: "source", header: "출처", enableSorting: !isMyData,
+    cell: ({ row }) => <span className="source" title={row.original.source}>
+      {row.original.source.startsWith("MOIS_") ? "행정안전부" : sourceNames[row.original.source] ?? row.original.source}</span> }
   const columns: ColumnDef<Item>[] = [
-    { accessorKey: "name", header: "표준명", cell: ({ row }) => <button className="link" onClick={() => void open(row.original)}>{row.original.name}</button> },
+    nameColumn,
+    ...(isMyData ? ([
+      { accessorKey: "organization", header: kind === "mydata_items" ? "보유기관" : "이용기관", enableSorting: false },
+      ...(kind === "mydata_bundles" ? [{ accessorKey: "bundle_code", header: "묶음 코드", enableSorting: false }] : []),
+    ] satisfies ColumnDef<Item>[]) : ([
     { id: "physical", accessorFn: row => row.physical_name ?? row.abbreviation ?? row.logical_type, header: kind === "words" ? "약어" : kind === "terms" ? "물리명" : "논리 자료형",
       cell: ({ getValue }) => getValue() ? <span className="code-cell"><code>{String(getValue())}</code><CopyButton value={String(getValue())} label="물리명 또는 약어 복사" /></span> : "—" },
     ...(kind === "terms" ? [{ accessorKey: "postgresql_type", header: "PostgreSQL 타입",
       cell: ({ row }: { row: { original: Item } }) => row.original.postgresql_type ? <span className="code-cell"><code>{row.original.postgresql_type}</code><CopyButton value={row.original.postgresql_type} label="타입 복사" /></span> : "매핑 없음" }] : []),
     { accessorKey: "definition", header: "정의", cell: ({ row }) => <>{row.original.definition}{!!row.original.matched_synonyms?.length && <small className="alias">동의어 일치 · {row.original.matched_synonyms.join(", ")}</small>}</> },
     { accessorKey: "status", header: "상태", cell: ({ row }) => <Status value={row.original.status} /> },
-    { accessorKey: "source", header: "출처", cell: ({ row }) =>
-      <span className="source" title={row.original.source.startsWith("MOIS_") ? row.original.source : undefined}>{row.original.source.startsWith("MOIS_") ? "행정안전부" : sourceNames[row.original.source] ?? row.original.source}</span> },
+    ] satisfies ColumnDef<Item>[])),
+    sourceColumn,
   ]
   const table = useReactTable({ data: items?.items ?? [], columns, state: { sorting }, getCoreRowModel: getCoreRowModel(),
     manualSorting: true, enableMultiSort: false, onSortingChange: update => filter({ page: 1, sorting: typeof update === "function" ? update(sorting) : update }) })
 
   return <>
-    <div className="head dictionary-head"><div><h1>{screen === "search" ? "통합검색" : kinds[kind]}</h1>
-      <p>표준 명칭, 물리명과 PostgreSQL 데이터 타입을 찾아보세요.</p></div>
-      {admin && <Button variant="primary" size="lg" icon={<Plus size={17} />} label={kinds[kind] + " 등록"} onClick={() => setSelection("new")} />}
+    <div className="head dictionary-head"><div><h1>{screen === "search" ? "통합검색" : kindChoices[kind]}</h1>
+      <p>{screen === "search" ? "공통표준과 공공 마이데이터를 출처별로 찾아보세요." : "표준 명칭, 물리명과 PostgreSQL 데이터 타입을 찾아보세요."}</p></div>
+      {admin && !isMyData && <Button variant="primary" size="lg" icon={<Plus size={17} />} label={kinds[kind] + " 등록"}
+        onClick={() => { detailRequest.current += 1; setSelection("new") }} />}
     </div>
     <section className="panel">
-      {screen === "search" && <div className="tabs" aria-label="사전 종류">{(Object.keys(kinds) as Kind[]).map(key => {
+      {screen === "search" && <div className="tabs" aria-label="사전 종류">{(Object.keys(kindChoices) as SearchKind[]).map(key => {
         const Icon = kindIcons[key]
-        return <button key={key} aria-pressed={key === kind} className={key === kind ? "selected" : ""} onClick={() => filter({ kind: key, page: 1, sorting: [] })}><Icon size={16} />{kinds[key]}</button>
+        return <button key={key} aria-pressed={key === kind} className={key === kind ? "selected" : ""}
+          onClick={() => { closeDetail(); filter({ kind: key, page: 1, sorting: [] }) }}><Icon size={16} />{kindChoices[key]}</button>
       })}</div>}
-      <div className="toolbar"><div className="search"><Search size={17} /><input aria-label="검색어" placeholder="한글명, 영문명, 약어, 동의어 검색" value={q} onChange={event => filter({ q: event.target.value, page: 1 })} /></div>
-        <select aria-label="상태 필터" value={status} onChange={event => filter({ status: event.target.value, page: 1 })}><option value="">전체 상태</option>{Object.entries(states).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select>
+      <div className="toolbar dictionary-toolbar"><div className="search"><Search size={17} /><input aria-label="검색어"
+        placeholder={kind === "mydata_bundles" ? "서비스명, 묶음 코드, 구성 항목 검색" : isMyData ? "본인정보명, 보유기관 검색" : "한글명, 영문명, 약어, 동의어 검색"}
+        value={q} onChange={event => { closeDetail(); filter({ q: event.target.value, page: 1 }) }} /></div>
+        {screen === "search" && <select aria-label="출처 필터" value={source} onChange={event => {
+          const selected = event.target.value
+          closeDetail()
+          filter({ source: selected, kind: selected === myDataSource ? "mydata_items" : isMyData ? "terms" : kind,
+            status: selected === myDataSource ? "" : status, page: 1, sorting: [] })
+        }}>{Object.entries(searchSources).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>}
+        {!isMyData && <select aria-label="상태 필터" value={status} onChange={event => filter({ status: event.target.value, page: 1 })}><option value="">전체 상태</option>{Object.entries(states).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select>}
       </div>
       {error && <div className="error" role="alert">{error}</div>}
       {!loading && items?.alias_status === "AMBIGUOUS" && <p className="toolbar" role="status">이 동의어와 일치하는 표준이 여러 개입니다.</p>}
       <div className="table-scroll"><table><thead>{table.getHeaderGroups().map(group => <tr key={group.id}>{group.headers.map(header =>
-        <th key={header.id} aria-sort={header.column.getIsSorted() === "asc" ? "ascending" : header.column.getIsSorted() === "desc" ? "descending" : "none"}><button onClick={header.column.getToggleSortingHandler()}>{flexRender(header.column.columnDef.header, header.getContext())}<ArrowDownUp size={12} /></button></th>)}</tr>)}</thead>
+        <th key={header.id} aria-sort={header.column.getIsSorted() === "asc" ? "ascending" : header.column.getIsSorted() === "desc" ? "descending" : undefined}>
+          {header.column.getCanSort() ? <button onClick={header.column.getToggleSortingHandler()}>{flexRender(header.column.columnDef.header, header.getContext())}<ArrowDownUp size={12} /></button> : flexRender(header.column.columnDef.header, header.getContext())}</th>)}</tr>)}</thead>
         <tbody>{!loading && table.getRowModel().rows.map(row => <tr key={row.original.id}>{row.getVisibleCells().map(cell => <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>)}</tr>)}</tbody>
       </table></div>
       {(loading || !items?.items.length) && <p className="empty" role="status">{loading ? "불러오는 중…" : error ? "결과를 불러올 수 없습니다." : "검색 조건에 맞는 항목이 없습니다."}</p>}
       <div className="pager"><span>총 <strong>{(items?.total ?? 0).toLocaleString("ko-KR")}</strong>건 · {page} 페이지</span><div><button aria-label="이전 페이지" disabled={page === 1} onClick={() => filter({ page: page - 1 })}><ChevronLeft size={16} /></button>
         <button aria-label="다음 페이지" disabled={!items?.next_page} onClick={() => filter({ page: page + 1 })}><ChevronRight size={16} /></button></div></div>
     </section>
-    {selection && <Editor key={selection === "new" ? "new" : selection.id} item={selection === "new" ? undefined : selection} kind={kind} admin={admin} close={() => setSelection(undefined)} onRevision={onRevision} />}
+    {selection && (isMyData ? selection !== "new" && <MyDataDetail key={selection.id} item={selection} kind={kind} close={closeDetail} /> :
+      <Editor key={selection === "new" ? "new" : selection.id} item={selection === "new" ? undefined : selection} kind={kind} admin={admin} close={closeDetail} onRevision={onRevision} />)}
   </>
+}
+
+function MyDataDetail({ item, kind, close }: { item: Item; kind: MyDataKind; close: () => void }) {
+  const section = useRef<HTMLElement>(null)
+  const bundle = kind === "mydata_bundles"
+  const members = item.members ?? []
+  useEffect(() => { section.current?.scrollIntoView({ block: "start" }) }, [])
+  return <section ref={section} className="panel editor" aria-label={myDataKinds[kind] + " 상세"}>
+    <div className="section-head"><h2>{item.name}</h2><button onClick={close}>닫기</button></div>
+    <dl className="grid mydata-summary">
+      {item.bundle_code && <div><dt>묶음 코드</dt><dd className="code-cell"><code>{item.bundle_code}</code><CopyButton value={item.bundle_code} label="묶음 코드 복사" /></dd></div>}
+      <div><dt>{bundle ? "이용기관" : "보유기관"}</dt><dd>{item.organization}</dd></div>
+      {item.detail_organization && item.detail_organization !== item.organization && <div><dt>상세 페이지 기관</dt><dd>{item.detail_organization}</dd></div>}
+      {!!item.categories?.length && <div><dt>분류</dt><dd>{item.categories.join(" / ")}</dd></div>}
+      <div><dt>출처</dt><dd>{item.source_url ? <a href={item.source_url} target="_blank" rel="noreferrer">공공 마이데이터 공식 목록</a> : sourceNames[item.source]}</dd></div>
+      {item.source_as_of && <div><dt>목록 기준일</dt><dd>{item.source_as_of}</dd></div>}
+    </dl>
+    {bundle && <><h3>구성 항목 {members.length.toLocaleString("ko-KR")}건</h3>
+      {members.length ? <div className="table-scroll mydata-members"><table aria-label="구성 항목">
+        <thead><tr><th scope="col">본인정보명</th><th scope="col">보유기관</th></tr></thead>
+        <tbody>{members.map((member, index) => <tr key={`${member.name}-${member.organization}-${index}`}>
+          <td>{member.name}</td><td>{member.organization}</td></tr>)}</tbody>
+      </table></div> : <p>공개된 구성 항목이 없습니다.</p>}</>}
+  </section>
 }
 
 const extras: Record<Kind, string[]> = {
