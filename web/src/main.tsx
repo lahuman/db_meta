@@ -16,6 +16,7 @@ import { Label } from "./components/ui/label"
 type Kind = "terms" | "words" | "domains"
 type MyDataKind = "mydata_items" | "mydata_bundles"
 type SearchKind = Kind | MyDataKind
+type MyDataMember = { name: string; organization: string }
 type DomainMapping = {
   dbms: string; verified_version: string; physical_type: string;
   length?: number | null; precision?: number | null; scale?: number | null;
@@ -28,7 +29,7 @@ type Item = {
   synonyms?: string[]; matched_synonyms?: string[]; matched_by?: string; usage_notes?: string;
   mappings?: DomainMapping[];
   organization?: string; detail_organization?: string; bundle_code?: string; categories?: string[];
-  members?: { name: string; organization: string }[]; source_url?: string; source_as_of?: string;
+  members?: MyDataMember[]; source_url?: string; source_as_of?: string;
   referenced_terms?: Item[]; [key: string]: unknown
 }
 type Envelope<T> = { dictionary_revision: number; result: T }
@@ -106,12 +107,13 @@ function Login({ onLogin }: { onLogin: () => void }) {
   </form></div>
 }
 
-async function all(kind: Kind) {
+async function all(kind: SearchKind, options: { q?: string; source?: string; revision?: number } = {}) {
   const items: Item[] = []
   let page: number | null = 1
-  let revision: number | undefined
+  let revision = options.revision
   while (page !== null) {
     const response: Envelope<Page> = await api("/search?" + new URLSearchParams({ kind, page: String(page), page_size: "100",
+      ...(options.q ? { q: options.q } : {}), ...(options.source ? { source: options.source } : {}),
       ...(revision === undefined ? {} : { expected_revision: String(revision) }) }))
     items.push(...response.result.items)
     page = response.result.next_page
@@ -216,31 +218,73 @@ function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; a
       <div className="pager"><span>총 <strong>{(items?.total ?? 0).toLocaleString("ko-KR")}</strong>건 · {page} 페이지</span><div><button aria-label="이전 페이지" disabled={page === 1} onClick={() => filter({ page: page - 1 })}><ChevronLeft size={16} /></button>
         <button aria-label="다음 페이지" disabled={!items?.next_page} onClick={() => filter({ page: page + 1 })}><ChevronRight size={16} /></button></div></div>
     </section>
-    {selection && (isMyData ? selection !== "new" && <MyDataDetail key={selection.id} item={selection} kind={kind} close={closeDetail} /> :
+    {selection && (isMyData ? selection !== "new" && <MyDataDetail key={selection.id} item={selection} kind={kind} revision={revision} close={closeDetail} /> :
       <Editor key={selection === "new" ? "new" : selection.id} item={selection === "new" ? undefined : selection} kind={kind} admin={admin} close={closeDetail} onRevision={onRevision} />)}
   </>
 }
 
-function MyDataDetail({ item, kind, close }: { item: Item; kind: MyDataKind; close: () => void }) {
+type MyDataDetailItem = Pick<Item, "name" | "organization" | "source" | "source_url" | "source_as_of" |
+  "bundle_code" | "detail_organization" | "categories" | "members">
+
+function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDataKind; revision: number; close: () => void }) {
   const section = useRef<HTMLElement>(null)
-  const bundle = kind === "mydata_bundles"
-  const members = item.members ?? []
-  useEffect(() => { section.current?.scrollIntoView({ block: "start" }) }, [])
-  return <section ref={section} className="panel editor" aria-label={myDataKinds[kind] + " 상세"}>
-    <div className="section-head"><h2>{item.name}</h2><button onClick={close}>닫기</button></div>
+  const heading = useRef<HTMLHeadingElement>(null)
+  const latestRequest = useRef(0)
+  const [personal, setPersonal] = useState<{ detail: MyDataDetailItem; fromBundle: boolean }>()
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState("")
+  const detail = personal?.detail ?? item
+  const detailKind = personal ? "mydata_items" : kind
+  const bundle = detailKind === "mydata_bundles"
+  const members = detail.members ?? []
+  useEffect(() => {
+    section.current?.scrollIntoView({ block: "start" })
+    heading.current?.focus({ preventScroll: true })
+  }, [detail])
+
+  async function openMember(member: MyDataMember) {
+    const request = ++latestRequest.current
+    setError("")
+    setPending(true)
+    const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, "")
+    try {
+      const candidates = await all("mydata_items", { source: myDataSource, q: member.organization, revision })
+      if (request !== latestRequest.current) return
+      const matches = candidates.filter(candidate => normalize(candidate.name) === normalize(member.name) &&
+        normalize(candidate.organization ?? "") === normalize(member.organization))
+      if (matches.length === 1) {
+        setPersonal({ detail: matches[0], fromBundle: false })
+      } else {
+        setPersonal({ detail: { ...member, source: item.source, source_url: item.source_url, source_as_of: item.source_as_of }, fromBundle: true })
+      }
+    } catch (err) {
+      if (request === latestRequest.current) setError(String(err))
+    } finally {
+      if (request === latestRequest.current) setPending(false)
+    }
+  }
+
+  return <section ref={section} className="panel editor" aria-label={myDataKinds[detailKind] + " 상세"}>
+    <div className="section-head"><h2 ref={heading} tabIndex={-1}>{detail.name}</h2><div className="inline">
+      {personal && <button type="button" onClick={() => setPersonal(undefined)}>묶음정보로 돌아가기</button>}
+      <button type="button" onClick={close}>닫기</button>
+    </div></div>
     <dl className="grid mydata-summary">
-      {item.bundle_code && <div><dt>묶음 코드</dt><dd className="code-cell"><code>{item.bundle_code}</code><CopyButton value={item.bundle_code} label="묶음 코드 복사" /></dd></div>}
-      <div><dt>{bundle ? "이용기관" : "보유기관"}</dt><dd>{item.organization}</dd></div>
-      {item.detail_organization && item.detail_organization !== item.organization && <div><dt>상세 페이지 기관</dt><dd>{item.detail_organization}</dd></div>}
-      {!!item.categories?.length && <div><dt>분류</dt><dd>{item.categories.join(" / ")}</dd></div>}
-      <div><dt>출처</dt><dd>{item.source_url ? <a href={item.source_url} target="_blank" rel="noreferrer">공공 마이데이터 공식 목록</a> : sourceNames[item.source]}</dd></div>
-      {item.source_as_of && <div><dt>목록 기준일</dt><dd>{item.source_as_of}</dd></div>}
+      {detail.bundle_code && <div><dt>묶음 코드</dt><dd className="code-cell"><code>{detail.bundle_code}</code><CopyButton value={detail.bundle_code} label="묶음 코드 복사" /></dd></div>}
+      <div><dt>{bundle ? "이용기관" : "보유기관"}</dt><dd>{detail.organization}</dd></div>
+      {detail.detail_organization && detail.detail_organization !== detail.organization && <div><dt>상세 페이지 기관</dt><dd>{detail.detail_organization}</dd></div>}
+      {!!detail.categories?.length && <div><dt>분류</dt><dd>{detail.categories.join(" / ")}</dd></div>}
+      <div><dt>출처</dt><dd>{detail.source_url ? <a href={detail.source_url} target="_blank" rel="noreferrer">
+        {personal?.fromBundle ? "공공 마이데이터 묶음 상세" : "공공 마이데이터 공식 목록"}</a> : sourceNames[detail.source]}</dd></div>
+      {detail.source_as_of && <div><dt>목록 기준일</dt><dd>{detail.source_as_of}</dd></div>}
     </dl>
+    {pending && <p role="status">본인정보를 불러오는 중…</p>}
+    {error && <div className="error" role="alert">{error}</div>}
     {bundle && <><h3>구성 항목 {members.length.toLocaleString("ko-KR")}건</h3>
       {members.length ? <div className="table-scroll mydata-members"><table aria-label="구성 항목">
         <thead><tr><th scope="col">본인정보명</th><th scope="col">보유기관</th></tr></thead>
         <tbody>{members.map((member, index) => <tr key={`${member.name}-${member.organization}-${index}`}>
-          <td>{member.name}</td><td>{member.organization}</td></tr>)}</tbody>
+          <td><button type="button" className="link" onClick={() => void openMember(member)}>{member.name}</button></td><td>{member.organization}</td></tr>)}</tbody>
       </table></div> : <p>공개된 구성 항목이 없습니다.</p>}</>}
   </section>
 }
