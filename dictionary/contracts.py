@@ -18,7 +18,8 @@ class Revision(Input):
 
 
 class Search(Revision):
-    kind: Kind | None = None
+    kind: Literal["words", "terms", "domains", "mydata_items", "mydata_bundles"] | None = None
+    source: Name | None = Field(default=None, description="출처 코드. 공공 마이데이터는 PUBLIC_MYDATA")
     q: str = Field(default="", max_length=200)
     status: Status | None = None
     page: int = Field(default=1, ge=1)

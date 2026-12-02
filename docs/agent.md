@@ -21,7 +21,7 @@ codex mcp add data_standards --url http://localhost:8000/mcp --bearer-token-env-
 | 도구 | 핵심 입력 | 결과 |
 | --- | --- | --- |
 | `get_standard_policy` | 선택 `target_dbms` | 규칙, 저장된 매핑의 DBMS(`stored_dbms`), 자동 검증 대상(`validated_dbms`), 에이전트 가이드 |
-| `search_dictionary` | `kind`, `q`, `status`, `page`, `page_size` | 표준과 동의어 검색 결과, 용어의 DB 물리명과 기본 코드 이름, 중의성, 다음 페이지 |
+| `search_dictionary` | `kind`, `source`, `q`, `status`, `page`, `page_size` | 출처별 표준과 동의어, 또는 공공 마이데이터 공개 목록, 다음 페이지 |
 | `get_term` | `term_id`, 선택 `target_dbms`, `code_style` | 정식명, DB 물리명, 코드 이름, 순서가 있는 단어, 도메인과 매핑 |
 | `get_domain` | `domain_id`, 선택 `target_dbms` | 논리 제약과 저장된 매핑, 선택된 물리 타입 |
 | `resolve_terms` | `logical_names`, 선택 `target_dbms`, `code_style` | 등록·조합 후보·모호함·미등록·사용 중지 구분, 등록 용어의 DB 물리명과 코드 이름, 별도 매핑 상태 |
@@ -43,6 +43,8 @@ codex mcp add data_standards --url http://localhost:8000/mcp --bearer-token-env-
 9. 최종 보고에는 사용한 `term_id`와 `domain_id`, 물리명·타입, revision, 검증 결과와 미해결 항목을 남깁니다.
 
 ## 실행 예제
+
+공공 마이데이터의 제공 대상 본인정보와 활용 서비스는 `search_dictionary`에서 `source: "PUBLIC_MYDATA"`로 조회합니다. `kind: "mydata_items"`와 `kind: "mydata_bundles"`로 목록을 선택할 수 있습니다. `q`에는 정보명, 기관명, 묶음 코드 또는 묶음의 구성 정보명을 넣을 수 있습니다. 기존 공통표준만 조회하려면 `source: "MOIS_2025_11"`을 사용합니다. `kind`와 `source`를 생략하면 표준사전을 검색합니다. [공공 마이데이터 자료와 범위](public-standards.md#공공-마이데이터)
 
 `resolve_terms`에 `API사용여부`를 보내면 `physical_name`은 `api_use_yn`, 기본 `code_name`은 `apiUseYn`입니다. `code_style`로 `upperCamel`(`ApiUseYn`)이나 `snake`(`api_use_yn`)를 선택할 수 있습니다. `resolve_code_names`에 세 표기 중 하나를 보내면 등록된 논리명과 `term_id`를 찾습니다. 이 도구의 `code_style`은 응답 표기를 선택합니다. 이름이 모호하면 `AMBIGUOUS`와 후보를 반환하므로 업무 정의를 확인합니다. `ready_for_code_naming`은 활성 용어의 코드 이름 제공 여부이며 SQL 생성에는 `ready_for_generation`을 확인합니다.
 

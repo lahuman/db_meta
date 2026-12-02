@@ -13,6 +13,7 @@ from dictionary.service import dictionary, envelope, mapping_for, record, resolv
 GUIDE = (
     "get_standard_policy로 대상 DBMS와 revision을 확인하고 이후 expected_revision을 전달합니다.",
     "resolve_terms로 논리명을 일괄 해석하고 업무 정의가 맞는 활성 등록 용어의 정식명을 사용합니다.",
+    "공공 마이데이터 공개 목록은 search_dictionary의 source=PUBLIC_MYDATA로 조회합니다. 용어 해석과 SQL 검증에는 등록된 표준용어를 사용합니다.",
     "등록 물리명과 DBMS 타입, 길이, 정밀도, 스케일을 유지합니다.",
     "후보·모호함·미등록·사용 중지·매핑 누락을 미해결로 보고합니다.",
     "기존 컬럼과 차이를 보고하고 이름 변경 및 데이터 마이그레이션 영향은 별도로 검토합니다.",
@@ -57,8 +58,24 @@ class PolicyResult(BaseModel):
     guide: list[str]
 
 
+class BundleMember(BaseModel):
+    name: str
+    organization: str
+
+
+class SearchItem(Detail):
+    source: str
+    source_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_as_of: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    organization: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    bundle_code: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    detail_organization: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    categories: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    members: list[BundleMember] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class SearchResult(BaseModel):
-    items: list[Detail]
+    items: list[SearchItem]
     page: int
     page_size: int
     total: int
@@ -122,7 +139,7 @@ class ValidationResult(BaseModel):
 
 TOOLS = {
     "get_standard_policy": (Target, Envelope[PolicyResult], "명명규칙, 지원 DBMS, 사전 revision과 에이전트 지침을 조회합니다."),
-    "search_dictionary": (Search, Envelope[SearchResult], "한글명, 영문명, 약어와 등록 동의어로 사전을 검색합니다."),
+    "search_dictionary": (Search, Envelope[SearchResult], "출처 코드별로 표준사전 또는 공공 마이데이터의 본인정보·묶음정보 공개 목록을 검색합니다."),
     "get_term": (TermQuery, Envelope[TermResult], "용어 ID의 순서 있는 단어 구성과 연결 도메인 및 대상 매핑을 조회합니다."),
     "get_domain": (DomainQuery, Envelope[DomainResult], "도메인 ID의 논리 제약과 DBMS별 물리 타입을 조회합니다."),
     "resolve_terms": (Resolve, Envelope[list[Resolution]], "여러 논리명을 등록 용어, 동의어 또는 조합 후보로 해석합니다."),

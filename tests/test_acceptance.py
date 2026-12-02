@@ -224,6 +224,21 @@ def test_real_mcp_sdk_and_revision(admin, url):
                     args = {"expected_revision": revision}
                     matches = await call("search_dictionary", {**args, "q": "cust_no"})
                     assert matches["result"]["items"][0]["name"] == "고객번호"
+                    demo = await call("search_dictionary", {**args, "source": "DEMO", "kind": "terms", "q": "cust_no"})
+                    assert [item["source"] for item in demo["result"]["items"]] == ["DEMO"]
+                    mydata = await call("search_dictionary", {**args, "source": "PUBLIC_MYDATA", "page_size": 1})
+                    assert mydata["dictionary_revision"] == revision
+                    assert (mydata["result"]["total"], mydata["result"]["next_page"]) == (456, 2)
+                    personal = await call("search_dictionary", {**args, "kind": "mydata_items", "q": "주민등록표 등·초본"})
+                    item, = personal["result"]["items"]
+                    assert (item["source"], item["organization"], item["source_as_of"]) == ("PUBLIC_MYDATA", "행정안전부", "2026-12-02")
+                    assert "physical_name" not in item
+                    bundle = await call("search_dictionary", {**args, "source": "PUBLIC_MYDATA", "kind": "mydata_bundles", "q": "1060797"})
+                    item, = bundle["result"]["items"]
+                    assert item["bundle_code"] == "1060797" and item["source_url"].endswith("bundleSeqno=1060797")
+                    assert {"name": "공무원 연금내역서", "organization": "공무원연금공단"} in item["members"]
+                    unrelated = await call("search_dictionary", {**args, "source": "DEMO", "kind": "mydata_bundles"})
+                    assert unrelated["result"]["total"] == 0
                     found = await call("resolve_terms", {**args, "logical_names": ["고객번호", "고객명", "주문금액"]})
                     terms = [item["term"] for item in found["result"]]
                     customer = await call("get_term", {**args, "term_id": terms[0]["term_id"]})
@@ -373,6 +388,8 @@ def test_mcp_validates_example_ddl_like_structured_columns(admin, url):
                     matches = await lookup("search_dictionary", {"kind": "terms", "q": logical_name})
                     search_term = next(item for item in matches["items"] if item["id"] == term_id)
                     assert (search_term["physical_name"], search_term["code_name"]) == ("api_use_yn", "apiUseYn")
+                    public_matches = await lookup("search_dictionary", {"source": SOURCE, "kind": "terms", "q": logical_name})
+                    assert any(item["id"] == term_id and item["source"] == SOURCE for item in public_matches["items"])
                     forward, = await lookup("resolve_terms", {"logical_names": [logical_name]})
                     assert forward["status"] == "EXACT_MATCH" and forward["ready_for_code_naming"]
                     term = forward["term"]

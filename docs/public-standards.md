@@ -43,3 +43,19 @@ python scripts/prepare_public_seed.py <개정판.xlsx> public-release.json --cou
 항목은 사전 종류와 정식명으로 대조합니다. 공식 명칭이 바뀌면 이전 명칭의 폐기와 새 명칭의 추가로 표시합니다. 누락에 따른 폐기 판정은 기존 공공 표준 이력이 있는 항목에만 적용합니다. **부분 목록으로 변환하지 마세요.** 승인 결과는 묶음당 사전 리비전 하나와 변경 전후 이력에 기록합니다. 미리보기 이후 사전이 바뀌면 다시 미리봅니다. 같은 원본으로 후속 승인을 이어갈 수 있고, 이미 반영한 개정판에 다른 체크섬을 제출하면 거부합니다.
 
 관리 API는 `POST /api/v1/public-releases/preview`와 `POST /api/v1/public-releases/apply`입니다. [OpenAPI 화면](http://localhost:8000/api/v1/docs)
+
+## 공공 마이데이터
+
+공식 대민포털에서 2026년 12월 2일 조회한 **제공요구 대상 본인정보 248종과 활용 서비스 208건**을 별도 출처 `PUBLIC_MYDATA`에 등록합니다. 본인정보에는 공개 정보명과 보유기관이 들어갑니다. 묶음정보에는 서비스명, 공개 묶음 코드, 이용기관, 분류와 상세 페이지에 공개된 구성 정보명·보유기관 1,850건이 들어갑니다. 포털 목록과 상세 페이지의 기관 표기가 다르면 `organization`과 `detail_organization`에 각각 보존합니다. [본인정보 목록](https://www.mydata.go.kr/pc/intro/pvsnTrgtSfif.do) · [공공 마이데이터 활용 서비스](https://www.mydata.go.kr/pc/intro/introBundleInfoView.do)
+
+`alembic upgrade head`가 공식 목록 스냅샷을 별도 테이블에 등록합니다. 기존 사전에 적용하면 사전 리비전 하나와 목록 등록 이력이 추가됩니다. 본인정보 이름과 묶음 구성은 조회용 메타데이터이며, 공개 목록에 없는 API 세부 필드, 개인 데이터 값, DB 물리명과 타입을 생성하지 않습니다. 기존 공통표준의 용어·단어·도메인 및 DBMS 매핑은 계속 `resolve_terms`와 `validate_schema`에 사용합니다.
+
+```json
+{"source":"PUBLIC_MYDATA","kind":"mydata_items","q":"주민등록표 등·초본"}
+```
+
+```json
+{"source":"PUBLIC_MYDATA","kind":"mydata_bundles","q":"1060797"}
+```
+
+두 예시는 MCP `search_dictionary`의 입력입니다. 원본 목록을 다시 수집할 때는 `lxml`이 있는 작업 환경에서 `python scripts/prepare_public_mydata.py <새-스냅샷.json> --as-of YYYY-MM-DD`를 실행합니다. 이미 적용된 마이그레이션의 스냅샷을 그대로 보관합니다.

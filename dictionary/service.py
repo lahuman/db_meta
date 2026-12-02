@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased, lazyload
 from dictionary.ddl import type_signature
 from dictionary.lookup import lookup_digest, lookup_entries
 from dictionary.models import Audit, Domain, LookupKey, Mapping, Policy, Session, Term, TermWord, Word
+from dictionary.public_mydata import KINDS as MYDATA_KINDS, SOURCE as MYDATA_SOURCE, search_public_mydata
 from dictionary.rules import DDL_DBMS, INPUTS, RuleError, compose, identifier_issue, normalize, pg_type, validate_domain
 
 
@@ -178,7 +179,9 @@ def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None,
     return {"records": [after for _, _, _, after in audit], "affected_term_ids": sorted(impacts)}
 
 
-def search(db, kind, q, status, page, page_size, sort, descending):
+def search(db, kind, q, status, page, page_size, sort, descending, source=None):
+    if kind in MYDATA_KINDS or (kind is None and source == MYDATA_SOURCE):
+        return search_public_mydata(db, kind, source, q, status, page, page_size, sort, descending)
     needle = normalize(q)
     rows = []
     alias_targets = []
@@ -193,6 +196,8 @@ def search(db, kind, q, status, page, page_size, sort, descending):
                 Mapping, (Mapping.domain_id == Term.domain_id) & (Mapping.dbms == "postgresql"))
         if status:
             statement = statement.where(model.status == status)
+        if source:
+            statement = statement.where(model.source == source)
         for row in db.execute(statement).mappings():
             direct = not needle or any(needle in normalize(row[key]) for key in names)
             aliases = [(value, normalize(value)) for value in row.get("synonyms", [])] if needle else []

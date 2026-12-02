@@ -107,6 +107,19 @@ class LookupKey(Base):
     __table_args__ = (Index("ix_lookup_keys_record_id", "record_id"),)
 
 
+class PublicMyDataEntry(Base):
+    __tablename__ = "public_mydata_entries"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str]
+    name: Mapped[str]
+    organization: Mapped[str]
+    as_of: Mapped[str]
+    code: Mapped[str | None]
+    detail_organization: Mapped[str | None]
+    categories: Mapped[list] = mapped_column(JSON)
+    members: Mapped[list] = mapped_column(JSON)
+
+
 class Audit(Base):
     __tablename__ = "audit"
     id: Mapped[int] = mapped_column(primary_key=True)
