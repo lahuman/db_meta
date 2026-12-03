@@ -207,6 +207,68 @@ def test_viewer_csrf_token_expiry_and_revocation(admin, url):
         assert reader.get("/api/v1/audit").status_code == 403
 
 
+def test_external_mcp_application_approval_and_revocation(admin, url):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    path = "/api/v1/mcp-access"
+    form = {"applicant": "외부 개발팀", "contact": "agent@example.test", "purpose": "AI Agent 명명규칙 확인"}
+    with httpx.Client(base_url=url, headers=HEADERS) as applicant:
+        assert applicant.get(path + "/requests").status_code == 401
+        assert applicant.get("/api/v1/search").status_code == 401
+        assert applicant.post(path + "/requests", json=form, headers={"Origin": "http://untrusted.invalid"}).status_code == 403
+        submitted = applicant.post(path + "/requests", json=form)
+        assert submitted.status_code == 201 and submitted.headers["cache-control"] == "no-store"
+        code = submitted.json()["code"]
+        request_id, _ = code.split(".")
+        proof = {"code": code}
+        assert applicant.post(path + "/status", json=proof).json()["status"] == "PENDING"
+        assert applicant.post(path + "/claim", json=proof).status_code == 409
+        assert applicant.post(path + "/status", json={"code": request_id + "." + "a" * 43}).status_code == 404
+        rows = admin.get(path + "/requests").json()["items"]
+        pending, = [row for row in rows if row["id"] == request_id]
+        assert pending["applicant"] == form["applicant"] and pending["status"] == "PENDING"
+        assert "claim_digest" not in pending and "token_digest" not in pending
+        review = path + f"/requests/{request_id}/review"
+        assert applicant.post(review, json={"action": "approve"}).status_code == 401
+        assert admin.post(review, json={"action": "approve", "expires_in_days": 7}).json()["status"] == "APPROVED"
+        assert admin.post(review, json={"action": "approve"}).status_code == 409
+        started_at = int(time.time())
+        claimed = applicant.post(path + "/claim", json=proof)
+        assert claimed.status_code == 200 and claimed.headers["cache-control"] == "no-store"
+        access = claimed.json()
+        assert access["scope"] == "standards:read" and access["mcp_url"] == HEADERS["origin"] + "/mcp"
+        assert started_at + 7 * 86400 <= access["expires_at"] <= int(time.time()) + 7 * 86400
+        assert applicant.post(path + "/claim", json=proof).status_code == 409
+        assert applicant.post(path + "/status", json=proof).json()["status"] == "ACTIVE"
+        authorization = {"Authorization": "Bearer " + access["token"]}
+        matches = applicant.get("/api/v1/search", params={"kind": "terms", "q": "cust_no"}, headers=authorization).json()
+        assert matches["result"]["items"][0]["name"] == "고객번호"
+        term_id = matches["result"]["items"][0]["id"]
+        assert applicant.get(f"/api/v1/records/terms/{term_id}", headers=authorization).status_code == 200
+        assert applicant.get("/api/v1/tokens", headers=authorization).status_code == 401
+        assert applicant.post("/api/v1/changes", json={"reason": "test"}, headers=authorization).status_code == 401
+
+        async def resolve_approved_token():
+            async with httpx.AsyncClient(headers=authorization) as client:
+                async with streamable_http_client(url + "/mcp", http_client=client) as (read, write, _):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        result = await session.call_tool("resolve_terms", {"logical_names": ["고객번호"],
+                                                         "expected_revision": matches["dictionary_revision"]})
+                        assert not result.isError
+                        assert result.structuredContent["result"][0]["term"]["term_id"] == term_id
+        anyio.run(resolve_approved_token)
+
+        assert admin.post(review, json={"action": "revoke"}).json()["status"] == "REVOKED"
+        assert applicant.get("/api/v1/search", headers=authorization).status_code == 401
+        assert applicant.post("/mcp", headers=authorization).status_code == 401
+        assert applicant.post(path + "/status", json=proof).json()["status"] == "REVOKED"
+        refused = applicant.post(path + "/requests", json=form).json()["code"]
+        assert admin.post(path + f"/requests/{refused.split('.')[0]}/review", json={"action": "reject"}).json()["status"] == "REJECTED"
+        assert applicant.post(path + "/claim", json={"code": refused}).status_code == 409
+
+
 def test_real_mcp_sdk_and_revision(admin, url):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client

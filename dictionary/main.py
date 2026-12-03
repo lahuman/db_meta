@@ -19,7 +19,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.routing import Route
 
-from dictionary.auth import COOKIE, PASSWORDS, PUBLIC_URL, admin, authenticate, credentials_user, csrf, current_user, digest, issue
+from dictionary.access import router as access_router
+from dictionary.auth import COOKIE, PASSWORDS, PUBLIC_URL, admin, credentials_user, csrf, current_user, dictionary_reader, digest, issue, mcp_authorized
 from dictionary.contracts import CsvImport, DomainQuery, Edit, PublicRelease, PublicReleaseApproval, Resolve, Search, Target, TermQuery, Validate
 from dictionary.models import Audit, Credential, Session, Term, TermWord, User
 from dictionary.public_release import approve_release, plan_release
@@ -68,11 +69,11 @@ class McpRoute:
             return
         scheme, _, raw = request.headers.get("authorization", "").partition(" ")
         try:
-            user = await run_in_threadpool(authenticate, raw, "standards:read") if scheme.lower() == "bearer" else None
+            authorized = scheme.lower() == "bearer" and await run_in_threadpool(mcp_authorized, raw)
         except SQLAlchemyError:
             await JSONResponse({"error": "database_unavailable"}, 503)(scope, receive, send)
             return
-        if user is None:
+        if not authorized:
             await JSONResponse({"error": "invalid_token"}, 401, headers={"WWW-Authenticate": 'Bearer scope="standards:read"'})(scope, receive, send)
             return
         await scope["app"].state.mcp_manager.handle_request(scope, receive, send)
@@ -89,9 +90,11 @@ async def lifespan(application):
 app = FastAPI(title="데이터 표준사전", version="1.0.0", lifespan=lifespan,
               docs_url="/api/v1/docs", openapi_url="/api/v1/openapi.json")
 app.router.routes.append(Route("/mcp", McpRoute(), methods=["GET", "POST", "DELETE"]))
+app.include_router(access_router)
 API = "/api/v1"
 Viewer = Annotated[User, Depends(current_user)]
 Admin = Annotated[User, Depends(admin)]
+Reader = Annotated[User | None, Depends(dictionary_reader)]
 
 
 @app.exception_handler(RuleError)
@@ -243,12 +246,12 @@ def revoke_token(key: str, user: Viewer):
 
 
 @app.get(API + "/policy", response_model=TOOLS["get_standard_policy"][1])
-def get_policy(_: Viewer, data: Annotated[Target, Query()]):
+def get_policy(_: Reader, data: Annotated[Target, Query()]):
     return run("get_standard_policy", data)
 
 
 @app.get(API + "/search", response_model=TOOLS["search_dictionary"][1])
-def get_search(_: Viewer, data: Annotated[Search, Query()]):
+def get_search(_: Reader, data: Annotated[Search, Query()]):
     return run("search_dictionary", data)
 
 
@@ -263,17 +266,17 @@ def post_validate(data: Validate, _: Viewer):
 
 
 @app.get(API + "/terms/{term_id}", response_model=TOOLS["get_term"][1])
-def get_term(_: Viewer, data: Annotated[TermQuery, Depends()]):
+def get_term(_: Reader, data: Annotated[TermQuery, Depends()]):
     return run("get_term", data)
 
 
 @app.get(API + "/domains/{domain_id}", response_model=TOOLS["get_domain"][1])
-def get_domain(_: Viewer, data: Annotated[DomainQuery, Depends()]):
+def get_domain(_: Reader, data: Annotated[DomainQuery, Depends()]):
     return run("get_domain", data)
 
 
 @app.get(API + "/records/{kind}/{key}")
-def get_record(kind: Kind, key: str, _: Viewer):
+def get_record(kind: Kind, key: str, _: Reader):
     with dictionary() as (db, policy):
         item = snapshot(record(db, kind, key))
         if kind in {"words", "domains"}:

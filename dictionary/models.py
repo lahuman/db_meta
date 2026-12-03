@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 
-from sqlalchemy import ForeignKey, Index, String, create_engine, text
+from sqlalchemy import BigInteger, ForeignKey, Index, String, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 
@@ -149,6 +149,25 @@ class Credential(Base):
     label: Mapped[str]
     expires_at: Mapped[int | None]
     revoked: Mapped[bool] = mapped_column(default=False)
+
+
+class McpAccessRequest(Base):
+    __tablename__ = "mcp_access_requests"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    claim_digest: Mapped[str] = mapped_column(String(64))
+    applicant: Mapped[str]
+    contact: Mapped[str]
+    purpose: Mapped[str]
+    created_at: Mapped[int] = mapped_column(BigInteger)
+    decision: Mapped[str]
+    reviewed_by: Mapped[str | None] = mapped_column(ForeignKey("users.username"))
+    reviewed_at: Mapped[int | None] = mapped_column(BigInteger)
+    expires_in_days: Mapped[int | None]
+    claimed_at: Mapped[int | None] = mapped_column(BigInteger)
+    token_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[int | None] = mapped_column(BigInteger)
+    revoked_at: Mapped[int | None] = mapped_column(BigInteger)
+    revoked_by: Mapped[str | None] = mapped_column(ForeignKey("users.username"))
 
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./local.db")

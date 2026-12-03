@@ -7,8 +7,9 @@ from uuid import uuid4
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import HTTPException, Request
+from sqlalchemy import select
 
-from dictionary.models import Credential, Session, User
+from dictionary.models import Credential, McpAccessRequest, Session, User
 
 
 PASSWORDS = PasswordHasher()
@@ -43,7 +44,27 @@ def authenticate(raw, scope):
         return db.get(User, cred.owner)
 
 
-def csrf(request):
+def mcp_authorized(raw):
+    if not raw or len(raw) > 128:
+        return False
+    if authenticate(raw, "standards:read") is not None:
+        return True
+    with Session() as db:
+        record = db.scalar(select(McpAccessRequest).where(McpAccessRequest.token_digest == digest(raw)))
+        return bool(record and record.decision == "APPROVED" and record.claimed_at is not None
+                    and record.revoked_at is None and (record.expires_at is None or record.expires_at > time.time()))
+
+
+def dictionary_reader(request: Request):
+    authorization = request.headers.get("authorization")
+    if authorization is None:
+        return current_user(request)
+    scheme, _, raw = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not mcp_authorized(raw):
+        raise HTTPException(401, "유효한 읽기 전용 토큰을 입력하세요.")
+
+
+def csrf(request: Request):
     if request.headers.get("origin") != PUBLIC_URL or request.headers.get("x-standards-request") != "1":
         raise HTTPException(403, "서비스 주소와 요청 헤더를 확인하세요.")
 

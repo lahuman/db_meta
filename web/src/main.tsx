@@ -59,9 +59,10 @@ const nav = [
 ] as const
 type Screen = typeof nav[number][0]
 
-async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+async function api<T>(path: string, method = "GET", body?: unknown, token?: string): Promise<T> {
   const response = await fetch("/api/v1" + path, {
-    method, headers: { "Content-Type": "application/json", "X-Standards-Request": "1" },
+    method, headers: { "Content-Type": "application/json", "X-Standards-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    ...(token ? { credentials: "omit", cache: "no-store" } : {}),
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await response.json().catch(() => ({}))
@@ -104,17 +105,18 @@ function Login({ onLogin }: { onLogin: () => void }) {
     <Field name="password" label="비밀번호"><input id="password" name="password" type="password" autoComplete="current-password" required /></Field>
     {error && <div className="error" role="alert">{error}</div>}
     <Button variant="primary" type="submit" width="100%" size="lg" isLoading={busy} label="로그인" />
+    <a className="button" href="?connect=1">외부 MCP 사용 신청</a>
   </form></div>
 }
 
-async function all(kind: SearchKind, options: { q?: string; source?: string; revision?: number } = {}) {
+async function all(kind: SearchKind, options: { q?: string; source?: string; revision?: number; token?: string } = {}) {
   const items: Item[] = []
   let page: number | null = 1
   let revision = options.revision
   while (page !== null) {
     const response: Envelope<Page> = await api("/search?" + new URLSearchParams({ kind, page: String(page), page_size: "100",
       ...(options.q ? { q: options.q } : {}), ...(options.source ? { source: options.source } : {}),
-      ...(revision === undefined ? {} : { expected_revision: String(revision) }) }))
+      ...(revision === undefined ? {} : { expected_revision: String(revision) }) }), "GET", undefined, options.token)
     items.push(...response.result.items)
     page = response.result.next_page
     revision = response.dictionary_revision
@@ -122,7 +124,7 @@ async function all(kind: SearchKind, options: { q?: string; source?: string; rev
   return items
 }
 
-function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; admin: boolean; revision: number; onRevision: (n: number) => void }) {
+function Dictionary({ screen, admin, revision, onRevision, token }: { screen: Screen; admin: boolean; revision: number; onRevision: (n: number) => void; token?: string }) {
   const [preferences, setPreferences] = useState<Record<string, { q: string; source: string; status: string; page: number; kind: SearchKind; sorting: SortingState }>>({})
   const filters = preferences[screen] ?? { q: "", source: "", status: "", page: 1, kind: "terms", sorting: [] }
   const { q, source, status, page, sorting } = filters
@@ -145,18 +147,18 @@ function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; a
     const params = new URLSearchParams({ kind, q, page: String(page), page_size: "15", sort, descending: String(descending) })
     if (source) params.set("source", source)
     if (status) params.set("status", status)
-    api<Envelope<Page>>("/search?" + params).then(result => {
+    api<Envelope<Page>>("/search?" + params, "GET", undefined, token).then(result => {
       if (!cancelled) { setItems(result.result); onRevision(result.dictionary_revision) }
     }).catch(err => { if (!cancelled) setError(String(err)) }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [kind, q, source, page, status, sort, descending, revision, onRevision])
+  }, [kind, q, source, page, status, sort, descending, revision, onRevision, token])
   useEffect(() => { detailRequest.current += 1; setSelection(undefined) }, [screen, kind, source])
 
   async function open(row: Item) {
     if (isMyData) { setSelection(row); return }
     const request = ++detailRequest.current
     try {
-      const detail = await api<Envelope<Item>>("/records/" + kind + "/" + row.id)
+      const detail = await api<Envelope<Item>>("/records/" + kind + "/" + row.id, "GET", undefined, token)
       if (detailRequest.current === request) setSelection(detail.result)
     } catch (err) { if (detailRequest.current === request) setError(String(err)) }
   }
@@ -218,7 +220,7 @@ function Dictionary({ screen, admin, revision, onRevision }: { screen: Screen; a
       <div className="pager"><span>총 <strong>{(items?.total ?? 0).toLocaleString("ko-KR")}</strong>건 · {page} 페이지</span><div><button aria-label="이전 페이지" disabled={page === 1} onClick={() => filter({ page: page - 1 })}><ChevronLeft size={16} /></button>
         <button aria-label="다음 페이지" disabled={!items?.next_page} onClick={() => filter({ page: page + 1 })}><ChevronRight size={16} /></button></div></div>
     </section>
-    {selection && (isMyData ? selection !== "new" && <MyDataDetail key={selection.id} item={selection} kind={kind} revision={revision} close={closeDetail} /> :
+    {selection && (isMyData ? selection !== "new" && <MyDataDetail key={selection.id} item={selection} kind={kind} revision={revision} token={token} close={closeDetail} /> :
       <Editor key={selection === "new" ? "new" : selection.id} item={selection === "new" ? undefined : selection} kind={kind} admin={admin} close={closeDetail} onRevision={onRevision} />)}
   </>
 }
@@ -232,8 +234,8 @@ function sameMyDataItem(left: MyDataMember, right: Pick<Item, "name" | "organiza
   return normalize(left.name) === normalize(right.name) && normalize(left.organization) === normalize(right.organization ?? "")
 }
 
-function RelatedMyDataBundles({ name, organization, revision, open }: {
-  name: string; organization: string; revision: number; open: (bundle: Item) => void;
+function RelatedMyDataBundles({ name, organization, revision, token, open }: {
+  name: string; organization: string; revision: number; token?: string; open: (bundle: Item) => void;
 }) {
   const [bundles, setBundles] = useState<Item[]>()
   const [error, setError] = useState("")
@@ -241,11 +243,11 @@ function RelatedMyDataBundles({ name, organization, revision, open }: {
     let cancelled = false
     setBundles(undefined)
     setError("")
-    all("mydata_bundles", { source: myDataSource, q: organization, revision }).then(candidates => {
+    all("mydata_bundles", { source: myDataSource, q: organization, revision, token }).then(candidates => {
       if (!cancelled) setBundles(candidates.filter(bundle => bundle.members?.some(member => sameMyDataItem(member, { name, organization }))))
     }).catch(err => { if (!cancelled) setError(String(err)) })
     return () => { cancelled = true }
-  }, [name, organization, revision])
+  }, [name, organization, revision, token])
 
   return <>
     <h3>포함된 묶음정보{bundles ? ` ${bundles.length.toLocaleString("ko-KR")}건` : ""}</h3>
@@ -259,7 +261,7 @@ function RelatedMyDataBundles({ name, organization, revision, open }: {
   </>
 }
 
-function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDataKind; revision: number; close: () => void }) {
+function MyDataDetail({ item, kind, revision, token, close }: { item: Item; kind: MyDataKind; revision: number; token?: string; close: () => void }) {
   const section = useRef<HTMLElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const latestRequest = useRef(0)
@@ -280,7 +282,7 @@ function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDat
     setError("")
     setPending(true)
     try {
-      const candidates = await all("mydata_items", { source: myDataSource, q: member.organization, revision })
+      const candidates = await all("mydata_items", { source: myDataSource, q: member.organization, revision, token })
       if (request !== latestRequest.current) return
       const matches = candidates.filter(candidate => sameMyDataItem(member, candidate))
       const catalogItem = matches.length === 1 ? matches[0] : undefined
@@ -323,7 +325,7 @@ function MyDataDetail({ item, kind, revision, close }: { item: Item; kind: MyDat
           <td><button type="button" className="link" onClick={() => void openMember(member)}>{member.name}</button></td><td>{member.organization}</td></tr>)}</tbody>
       </table></div> : <p>공개된 구성 항목이 없습니다.</p>}</>}
     {!bundle && detail.organization && <RelatedMyDataBundles key={JSON.stringify([detail.name, detail.organization])} name={detail.name}
-      organization={detail.organization} revision={revision} open={related => setHistory(previous => [...previous, { detail: related, kind: "mydata_bundles" }])} />}
+      organization={detail.organization} revision={revision} token={token} open={related => setHistory(previous => [...previous, { detail: related, kind: "mydata_bundles" }])} />}
   </section>
 }
 
@@ -629,7 +631,256 @@ function PublicReleaseScreen({ onRevision }: { onRevision: (n: number) => void }
   </section>
 }
 
-function AgentScreen({ user, revision }: { user: Session; revision: number }) {
+type AccessStatus = { status: string; expires_in_days: number | null; claim_until: number | null; expires_at: number | null }
+type AccessRequest = AccessStatus & { id: string; applicant: string; contact: string; purpose: string; created_at: number; reviewed_by: string | null }
+const accessStates: Record<string, string> = {
+  PENDING: "검토 대기", APPROVED: "승인 · 토큰 수령 가능", ACTIVE: "토큰 사용 중", REJECTED: "반려",
+  EXPIRED: "토큰 만료", CLAIM_EXPIRED: "수령 기한 만료", REVOKED: "접근 폐기",
+}
+const accessPrompt = "데이터 표준사전 MCP에서 PostgreSQL 명명규칙과 사전 리비전을 조회해 줘. 같은 리비전에서 API사용여부의 코드 이름, DB 물리명과 도메인 타입을 확인해 줘. 조회 결과로 CREATE TABLE 예제를 작성하고 validate_schema로 검증해 줘. 리비전, 검증 결과와 미해결 항목을 알려 줘."
+const accessSteps = ["사용 신청", "승인 확인과 토큰 수령", "클라이언트 설정", "사전 활용"]
+
+function McpAccessSteps({ current }: { current: number }) {
+  return <ol className="access-steps" aria-label="외부 MCP 이용 순서">
+    {accessSteps.map((step, index) => <li key={step} aria-current={current === index ? "step" : undefined}>{step}</li>)}
+  </ol>
+}
+
+function McpConnection({ url, token, showToken = true }: { url: string; token?: string; showToken?: boolean }) {
+  const [check, setCheck] = useState("")
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  const config = `[mcp_servers.data_standards]\nurl = ${JSON.stringify(url)}\nbearer_token_env_var = "STANDARDS_MCP_TOKEN"`
+  const command = `codex mcp add data_standards --url ${JSON.stringify(url)} --bearer-token-env-var STANDARDS_MCP_TOKEN`
+
+  async function verify() {
+    if (!token) return
+    setBusy(true); setCheck(""); setError("")
+    try {
+      async function call<T>(id: number, method: string, params: unknown, protocol?: string): Promise<T> {
+        const response = await fetch("/mcp", { method: "POST", credentials: "omit", cache: "no-store",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream", ...(protocol ? { "MCP-Protocol-Version": protocol } : {}) },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) })
+        if (!response.ok) throw new Error(`MCP 연결 확인에 실패했습니다. HTTP ${response.status}`)
+        const message = await response.json()
+        if (message.error || message.result?.isError || !message.result) throw new Error("MCP 정책 조회에 실패했습니다.")
+        return message.result
+      }
+      const session = await call<{ protocolVersion: string }>(1, "initialize", {
+        protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "standards-web", version: "1.0" },
+      })
+      const policy = await call<{ structuredContent: Envelope<{ naming: string }> }>(2, "tools/call",
+        { name: "get_standard_policy", arguments: {} }, session.protocolVersion)
+      const { dictionary_revision, result } = policy.structuredContent
+      setCheck(`연결됨 · 사전 리비전 ${dictionary_revision} · ${result.naming === "upper" ? "대문자 SNAKE_CASE" : "소문자 snake_case"}`)
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  return <div className="connection-details">
+    <h3>클라이언트 설정</h3>
+    <Field name="connection-url" label="MCP 서버 주소"><div className="inline"><code id="connection-url" className="wrap">{url}</code><CopyButton label="MCP 주소 복사" value={url} /></div></Field>
+    {token && <>{showToken && <Field name="connection-token" label="읽기 전용 토큰"><div className="inline"><code id="connection-token" className="wrap">{token}</code><CopyButton label="토큰 복사" value={token} /></div></Field>}
+      <div className="inline"><button type="button" disabled={busy} onClick={() => void verify()}>{busy ? "확인 중…" : "MCP 연결 확인"}</button>
+        {check && <span role="status">{check}</span>}</div>
+      <p className="connection-note">웹에서 이 토큰으로 정책을 조회합니다. 에이전트 설정 후에는 아래 첫 요청을 보내 실제 연결을 확인하세요.</p>
+      {error && <div className="error" role="alert">{error}</div>}</>}
+    <details className="connection-option" open><summary>Codex CLI</summary>
+      <ol>
+        <li>아래 등록 명령을 실행합니다. 이미 서버를 등록했다면 <code>codex mcp list</code>에서 <code>data_standards</code>를 확인하세요.
+          <div className="connection-snippet"><pre>{command}</pre><CopyButton label="Codex 등록 명령 복사" value={command} /></div>
+        </li>
+        <li>Codex를 실행할 터미널에서 토큰을 환경변수에 입력합니다. 프롬프트가 나오면 토큰을 붙여넣습니다.
+          <div className="grid connection-shells">
+            <div><strong>PowerShell 7.2 이상</strong><pre>{'$env:STANDARDS_MCP_TOKEN = Read-Host "MCP token" -MaskInput'}</pre></div>
+            <div><strong>Bash</strong><pre>{'read -rsp "MCP token: " STANDARDS_MCP_TOKEN\nexport STANDARDS_MCP_TOKEN'}</pre></div>
+          </div>
+        </li>
+        <li>같은 터미널에서 <code>codex</code>를 실행하고 아래 <strong>첫 요청</strong>을 보냅니다.</li>
+      </ol>
+    </details>
+    <details className="connection-option"><summary>Codex 설정 파일로 등록</summary>
+      <p>사용자 <code>~/.codex/config.toml</code>에 아래 항목을 추가하거나 기존 <code>data_standards</code> 항목을 수정하세요. Codex가 시작될 때 <code>STANDARDS_MCP_TOKEN</code> 환경변수를 읽을 수 있어야 합니다.</p>
+      <div className="connection-snippet"><pre>{config}</pre><CopyButton label="연결 설정 복사" value={config} /></div>
+    </details>
+    <details className="connection-option"><summary>다른 MCP 클라이언트</summary>
+      <p>원격 MCP 서버 추가 화면에서 전송 방식은 <strong>Streamable HTTP</strong>를 선택하고 위 주소를 입력하세요. Bearer 토큰 입력란이나 인증 헤더 설정에 발급받은 토큰을 저장합니다.</p>
+      <pre>Authorization: Bearer &lt;발급받은 토큰&gt;</pre>
+    </details>
+    <section className="connection-usage" aria-labelledby="mcp-first-request">
+      <h3 id="mcp-first-request">첫 요청</h3>
+      <p>아래 요청을 에이전트에 보내 정책 조회, 용어 해석, DDL 검증을 같은 리비전에서 실행해 보세요.</p>
+      <blockquote>{accessPrompt}</blockquote><CopyButton label="첫 요청 복사" value={accessPrompt} />
+    </section>
+    <details className="connection-option"><summary>연결이 안 될 때</summary>
+      <ul>
+        <li>서버에 연결할 수 없으면 클라이언트에서 위 주소에 접근할 수 있는지 확인하세요. SSH 터널을 사용한다면 같은 호스트에서 터널을 실행한 상태로 연결하세요.</li>
+        <li>HTTP 401이면 Bearer 토큰 설정과 만료·폐기 여부를 확인하세요. Codex CLI는 토큰을 입력한 터미널에서 다시 시작합니다.</li>
+        <li><code>REVISION_MISMATCH</code>가 나오면 정책을 다시 조회하고 새 리비전으로 용어 조회와 검증을 반복하세요.</li>
+      </ul>
+    </details>
+  </div>
+}
+
+function PublicMcpAccess() {
+  const [mode, setMode] = useState<"apply" | "status" | "search">("apply")
+  const [code, setCode] = useState("")
+  const [status, setStatus] = useState<AccessStatus>()
+  const [connection, setConnection] = useState<{ token: string; mcp_url: string; expires_at?: number | null; issued: boolean }>()
+  const [search, setSearch] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const fields = Object.fromEntries(new FormData(event.currentTarget))
+    setError(""); setBusy(true)
+    try {
+      const result = await api<{ code: string }>("/mcp-access/requests", "POST", fields)
+      setCode(result.code); setStatus({ status: "PENDING", expires_in_days: null, claim_until: null, expires_at: null }); setMode("status")
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  async function refresh(event: FormEvent) {
+    event.preventDefault(); setBusy(true); setError(""); setStatus(undefined)
+    try { setStatus(await api<AccessStatus>("/mcp-access/status", "POST", { code })) }
+    catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  async function claim() {
+    setBusy(true); setError("")
+    try {
+      const result = await api<{ token: string; mcp_url: string; expires_at: number | null }>("/mcp-access/claim", "POST", { code })
+      setConnection({ ...result, issued: true }); setStatus(undefined); setCode("")
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  async function openSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const token = String(new FormData(event.currentTarget).get("token") ?? "").trim()
+    setBusy(true); setError("")
+    try {
+      const policy = await api<Envelope<unknown>>("/policy", "GET", undefined, token)
+      setRevision(policy.dictionary_revision)
+      setConnection({ token, mcp_url: new URL("/mcp", window.location.origin).href, issued: false })
+      setSearch(true)
+    } catch (err) { setError(String(err)) } finally { setBusy(false) }
+  }
+
+  return <main className={search ? "workspace" : "workspace public-access"}>
+    <div className="head"><div><h1>데이터 표준사전 MCP</h1><p>AI 에이전트에서 명명규칙과 표준 용어·도메인을 조회하고 DDL을 검증하세요.</p></div>
+      <a className="button" href="/">관리 화면 로그인</a></div>
+    <McpAccessSteps current={search ? 3 : connection ? 2 : mode === "apply" ? 0 : mode === "status" ? 1 : 3} />
+    {connection ? <>
+      <section className="panel editor"><div className="section-head"><h2>에이전트 연결</h2>
+        <button type="button" onClick={() => setSearch(value => !value)}>{search ? "통합검색 닫기" : "통합검색 열기"}</button></div>
+        {connection.issued && <p>토큰은 이 화면에서 한 번만 표시됩니다. 복사해 보관하세요. {connection.expires_at
+          ? <>만료일 <time dateTime={new Date(connection.expires_at * 1000).toISOString()}>{new Date(connection.expires_at * 1000).toLocaleString("ko-KR")}</time></>
+          : "유효기간 없음"}</p>}
+        <McpConnection url={connection.mcp_url} token={connection.token} showToken={connection.issued} />
+      </section>
+      {search && <div className="public-dictionary"><Dictionary screen="search" admin={false} revision={revision} onRevision={setRevision} token={connection.token} /></div>}
+    </> : <section className="panel">
+      <div className="tabs" aria-label="MCP 신청 메뉴">
+        <button type="button" disabled={busy} aria-pressed={mode === "apply"} className={mode === "apply" ? "selected" : ""} onClick={() => { setMode("apply"); setError("") }}>사용 신청</button>
+        <button type="button" disabled={busy} aria-pressed={mode === "status"} className={mode === "status" ? "selected" : ""} onClick={() => { setMode("status"); setError("") }}>신청 확인</button>
+        <button type="button" disabled={busy} aria-pressed={mode === "search"} className={mode === "search" ? "selected" : ""} onClick={() => { setMode("search"); setError("") }}>통합검색</button>
+      </div>
+      <div className="editor access-form">
+        {mode === "apply" ? <form onSubmit={submit}>
+          <p className="access-form-help">사용할 팀과 목적을 알려 주세요. 신청이 접수되면 확인 코드를 복사하고 <strong>신청 확인</strong>에서 검토 결과를 조회할 수 있습니다.</p>
+          <div className="grid"><Field name="mcp-applicant" label="신청자 또는 팀 이름"><input id="mcp-applicant" name="applicant" maxLength={100} required /></Field>
+            <Field name="mcp-contact" label="연락 이메일"><input id="mcp-contact" type="email" name="contact" maxLength={254} required /></Field></div>
+          <Field name="mcp-purpose" label="사용 목적"><textarea id="mcp-purpose" name="purpose" rows={3} maxLength={1000} required /></Field>
+          <button className="primary" disabled={busy}>MCP 사용 신청</button>
+        </form> : mode === "search" ? <form onSubmit={openSearch}>
+          <p className="access-form-help">발급된 토큰으로 웹에서 표준용어, 단어, 도메인을 조회할 수 있습니다.</p>
+          <Field name="mcp-search-token" label="발급받은 읽기 전용 토큰">
+            <input id="mcp-search-token" name="token" type="password" autoComplete="off" maxLength={128} required />
+          </Field>
+          <button className="primary" disabled={busy}>토큰으로 통합검색 열기</button>
+        </form> : <>
+          <form onSubmit={refresh}>
+            <p className="access-form-help">신청할 때 받은 확인 코드를 입력하세요. 승인 후 7일 안에 연결 토큰을 받을 수 있습니다.</p>
+            <Field name="mcp-claim-code" label="신청 확인 코드"><div className="inline">
+              <input id="mcp-claim-code" className="mono" value={code} autoComplete="off" maxLength={80} required disabled={busy}
+                onChange={event => { setCode(event.target.value); setStatus(undefined) }} />
+              {code && <CopyButton label="신청 확인 코드 복사" value={code} />}
+            </div></Field>
+            <button className="primary" disabled={busy}>신청 상태 확인</button>
+          </form>
+          {status && <div className="preview">
+            <p role="status">{accessStates[status.status]}</p>
+            {status.status === "PENDING" && <p>확인 코드를 보관하고 관리자 검토 후 이 화면에서 다시 확인하세요.</p>}
+            {status.status === "APPROVED" && <><p>수령 기한 {new Date(status.claim_until! * 1000).toLocaleString("ko-KR")}</p>
+              <p>토큰 유효기간 {status.expires_in_days === null ? "없음" : `${status.expires_in_days}일 · 수령 시점부터 계산`}</p>
+              <button type="button" className="primary" disabled={busy} onClick={() => void claim()}>연결 토큰 받기</button></>}
+            {status.status === "ACTIVE" && <button type="button" onClick={() => setMode("search")}>발급받은 토큰으로 통합검색</button>}
+          </div>}
+        </>}
+        {error && <div className="error" role="alert">{error}</div>}
+      </div>
+    </section>}
+  </main>
+}
+
+function McpAccessQueue() {
+  const [pending, setPending] = useState(true)
+  const [page, setPage] = useState(1)
+  const [items, setItems] = useState<{ items: AccessRequest[]; next_page: number | null }>()
+  const [durations, setDurations] = useState<Record<string, string>>({})
+  const [error, setError] = useState("")
+  const [loading, setLoading] = useState(true)
+  const [reviewing, setReviewing] = useState<string>()
+  const [change, setChange] = useState(0)
+  useEffect(() => {
+    let cancelled = false
+    setLoading(true)
+    api<{ items: AccessRequest[]; next_page: number | null }>(`/mcp-access/requests?pending=${pending}&page=${page}`).then(result => {
+      if (!cancelled) setItems(result)
+    }).catch(err => { if (!cancelled) setError(String(err)) }).finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
+  }, [pending, page, change])
+
+  async function review(id: string, action: "approve" | "reject" | "revoke") {
+    setReviewing(id); setError("")
+    try {
+      const expiry = durations[id] ?? "30"
+      await api(`/mcp-access/requests/${id}/review`, "POST", { action,
+        ...(action === "approve" ? { expires_in_days: expiry === "never" ? null : Number(expiry) } : {}) })
+      setChange(value => value + 1)
+    } catch (err) { setError(String(err)) } finally { setReviewing(undefined) }
+  }
+
+  return <section className="panel editor"><div className="section-head"><h2>외부 MCP 신청 관리</h2>
+    <label className="inline"><input type="checkbox" checked={pending} onChange={event => { setPending(event.target.checked); setPage(1); setError("") }} />검토 대기만 보기</label></div>
+    <p>신청 목적을 확인한 뒤 토큰 유효기간을 선택하고 승인하세요. 신청자는 확인 코드로 결과를 조회하고 승인 후 7일 안에 토큰을 수령합니다.</p>
+    {error && <div className="error" role="alert">{error}</div>}
+    {loading ? <p role="status">신청을 불러오는 중…</p> : !items?.items.length ? <p>이 페이지에 신청이 없습니다.</p> :
+      <div className="table-scroll"><table><thead><tr><th>신청자</th><th>요청 내용</th><th>처리</th></tr></thead>
+        <tbody>{items.items.map(row => <tr key={row.id}>
+          <td>{row.applicant}<br /><span className="muted">{row.contact}</span></td>
+          <td className="wrap">{row.purpose}</td>
+          <td><strong>{accessStates[row.status]}</strong>
+            {row.status === "PENDING" && <div className="inline access-review-actions">
+              <select aria-label={`${row.applicant} 토큰 유효기간`} value={durations[row.id] ?? "30"}
+                onChange={event => setDurations(previous => ({ ...previous, [row.id]: event.target.value }))}>
+                {[1, 7, 30, 365].map(days => <option key={days} value={days}>{days}일</option>)}<option value="never">유효기간 없음</option>
+              </select>
+              <button type="button" disabled={!!reviewing} onClick={() => void review(row.id, "approve")}>승인</button>
+              <button type="button" disabled={!!reviewing} onClick={() => void review(row.id, "reject")}>반려</button>
+            </div>}
+            {["APPROVED", "ACTIVE"].includes(row.status) && <div className="access-review-actions">
+              <button type="button" disabled={!!reviewing} onClick={() => void review(row.id, "revoke")}>접근 폐기</button></div>}
+          </td>
+        </tr>)}</tbody></table></div>}
+    <div className="inline access-review-actions"><button type="button" disabled={loading || page === 1} onClick={() => setPage(value => value - 1)}>이전</button>
+      <span>{page} 페이지</span><button type="button" disabled={loading || !items?.next_page} onClick={() => setPage(value => value + 1)}>다음</button></div>
+  </section>
+}
+
+function AgentScreen({ user, revision, navigate }: { user: Session; revision: number; navigate: (screen: Screen) => void }) {
   const [tokens, setTokens] = useState<Token[]>([])
   const [guide, setGuide] = useState<string[]>([])
   const [raw, setRaw] = useState("")
@@ -653,10 +904,18 @@ function AgentScreen({ user, revision }: { user: Session; revision: number }) {
       setRaw(response.token); await refresh()
     } catch (err) { setError(String(err)) }
   }
-  const config = `[mcp_servers.data_standards]\nurl = "${user.mcp_url}"\nbearer_token_env_var = "STANDARDS_MCP_TOKEN"`
-  return <><div className="head"><div><h1>에이전트 연결</h1><p>사전 조회와 컬럼 검증을 위한 MCP 연결을 설정합니다.</p></div></div>
-    <section className="panel editor"><h2>MCP 주소와 토큰</h2>
-      <div className="inline"><code>{user.mcp_url}</code><CopyButton label="MCP 주소 복사" value={user.mcp_url} /></div>
+  const claimUrl = new URL("/?connect=1", user.mcp_url).href
+  return <><div className="head"><div><h1>에이전트 연결</h1><p>외부 MCP 신청을 받거나 내 읽기 전용 토큰으로 연결하세요.</p></div>
+    <div className="inline"><button type="button" onClick={() => navigate("search")}>통합검색</button>
+      {user.role === "ADMIN" && <button type="button" onClick={() => navigate("terms")}>표준용어 관리</button>}</div></div>
+    <section className="panel editor"><h2>외부 에이전트 연결</h2>
+      <p>외부 사용자에게 아래 신청 링크를 공유하세요.</p>
+      <McpAccessSteps current={-1} />
+      <div className="inline"><a className="button" href={claimUrl}>MCP 사용 신청 페이지</a><CopyButton label="신청 링크 복사" value={claimUrl} /></div>
+    </section>
+    {user.role === "ADMIN" && <McpAccessQueue />}
+    <section className="panel editor"><h2>내 에이전트 연결</h2>
+      <p>이 계정으로 사용할 토큰의 이름과 유효기간을 지정해 발급하세요. 토큰이 표시되면 복사하고 아래 클라이언트 설정을 따르세요.</p>
       <form className="inline form-row" onSubmit={create}>
         <Field name="token-label" label="토큰 이름"><input id="token-label" name="label" required /></Field>
         <Field name="token-expiry" label="유효기간"><select id="token-expiry" name="expires_in_days" defaultValue="1">
@@ -665,7 +924,7 @@ function AgentScreen({ user, revision }: { user: Session; revision: number }) {
         </select></Field>
         <button className="primary">토큰 발급</button>
       </form>
-      {raw && <div className="preview"><p>발급된 토큰은 이 화면에서 한 번 표시됩니다.</p><code className="wrap">{raw}</code><CopyButton label="토큰 복사" value={raw} /></div>}
+      <McpConnection key={raw ? "issued" : "waiting"} url={user.mcp_url} token={raw || undefined} />
       {!!tokens.length && <ul className="token-list">{tokens.map(token => {
         const expires = token.expires_at === null ? null : new Date(token.expires_at * 1000)
         const state = token.revoked ? "폐기됨" : expires && expires.getTime() <= now ? "만료됨" : "사용 중"
@@ -674,9 +933,8 @@ function AgentScreen({ user, revision }: { user: Session; revision: number }) {
         </li>
       })}</ul>}
       {error && <div role="alert" className="error">{error}</div>}
-      <h3>Codex 연결 설정 예시</h3><pre>{config}</pre><CopyButton label="연결 설정 복사" value={config} />
-      <h3>에이전트 사용 지침</h3><ol>{guide.map(step => <li key={step}>{step}</li>)}</ol><CopyButton label="사용 지침 복사" value={guide.join("\n")} />
-    </section><ToolScreen screen="validate" revision={revision} /></>
+      <details><summary>사전 사용 지침</summary><ol>{guide.map(step => <li key={step}>{step}</li>)}</ol><CopyButton label="사용 지침 복사" value={guide.join("\n")} /></details>
+    </section><details className="panel editor"><summary>컬럼 정의 검증</summary><ToolScreen screen="validate" revision={revision} /></details></>
 }
 
 function SettingsScreen({ user: signedIn, onRevision }: { user: Session; onRevision: (n: number) => void }) {
@@ -774,13 +1032,12 @@ function App() {
   if (user === null) return <>{error && <div className="error" role="alert">{error}</div>}<Login onLogin={refresh} /></>
   const admin = user.role === "ADMIN"
   const isDictionary = ["search", "words", "terms", "domains"].includes(screen)
+  function navigate(next: Screen) { setScreen(next); if (["search", "words", "terms", "domains"].includes(next)) setDictionaryScreen(next) }
   return <div className="shell">
     <aside className="sidebar">
       <div className="brand"><span className="logo"><Database size={19} /></span><strong>데이터 표준사전</strong></div>
       <nav aria-label="주 메뉴">{nav.map(([key, label, Icon]) =>
-        <button key={key} aria-current={screen === key ? "page" : undefined} onClick={() => {
-          setScreen(key); if (["search", "words", "terms", "domains"].includes(key)) setDictionaryScreen(key)
-        }}><Icon size={18} />{label}</button>)}</nav>
+        <button key={key} aria-current={screen === key ? "page" : undefined} onClick={() => navigate(key)}><Icon size={18} />{label}</button>)}</nav>
       <div className="account"><span className="avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span><div><strong>{user.username}</strong><small>{admin ? "관리자" : "조회 사용자"}</small></div>
         <button aria-label="로그아웃" title="로그아웃" onClick={() => api("/logout", "POST").then(() => setUser(null)).catch(err => setError(String(err)))}><LogOut size={16} /></button></div>
     </aside>
@@ -789,11 +1046,13 @@ function App() {
         <div hidden={!isDictionary}><Dictionary screen={dictionaryScreen} admin={admin} revision={revision} onRevision={setRevision} /></div>
         {screen === "resolve" && <><div className="head"><div><h1>용어 찾기</h1><p>등록 표준, 동의어와 조합 후보를 구분합니다.</p></div></div><ToolScreen screen="resolve" revision={revision} /></>}
         {screen === "csv" && <CsvScreen admin={admin} onRevision={setRevision} />}
-        {screen === "agent" && <AgentScreen user={user} revision={revision} />}
+        {screen === "agent" && <AgentScreen user={user} revision={revision} navigate={navigate} />}
         {screen === "settings" && <SettingsScreen user={user} onRevision={setRevision} />}
       </div>
     </main>
   </div>
 }
 
-createRoot(document.getElementById("root")!).render(<Theme theme={neutralTheme} mode="light"><App /></Theme>)
+createRoot(document.getElementById("root")!).render(<Theme theme={neutralTheme} mode="light">
+  {new URLSearchParams(window.location.search).has("connect") ? <PublicMcpAccess /> : <App />}
+</Theme>)
