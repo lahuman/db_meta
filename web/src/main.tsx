@@ -57,6 +57,10 @@ const nav = [
   ["domains", kinds.domains, Database], ["resolve", "용어 찾기", CircleHelp],
   ["csv", "가져오기와 내보내기", Upload], ["agent", "에이전트 연결", Terminal], ["settings", "설정과 변경 이력", Settings],
 ] as const
+const navGroups = [
+  { label: "사전 조회", entries: nav.slice(0, 5) },
+  { label: "사전 운영", entries: nav.slice(5) },
+]
 type Screen = typeof nav[number][0]
 
 async function api<T>(path: string, method = "GET", body?: unknown, token?: string): Promise<T> {
@@ -187,17 +191,12 @@ function Dictionary({ screen, admin, revision, onRevision, token }: { screen: Sc
     manualSorting: true, enableMultiSort: false, onSortingChange: update => filter({ page: 1, sorting: typeof update === "function" ? update(sorting) : update }) })
 
   return <>
-    <div className="head dictionary-head"><div><h1>{screen === "search" ? "통합검색" : kindChoices[kind]}</h1>
+    <div className="head"><div><h1>{screen === "search" ? "통합검색" : kindChoices[kind]}</h1>
       <p>{screen === "search" ? "공통표준과 공공 마이데이터를 출처별로 찾아보세요." : "표준 명칭, 물리명과 PostgreSQL 데이터 타입을 찾아보세요."}</p></div>
       {admin && !isMyData && <Button variant="primary" size="lg" icon={<Plus size={17} />} label={kinds[kind] + " 등록"}
         onClick={() => { detailRequest.current += 1; setSelection("new") }} />}
     </div>
-    <section className="panel">
-      {screen === "search" && <div className="tabs" aria-label="사전 종류">{(Object.keys(kindChoices) as SearchKind[]).map(key => {
-        const Icon = kindIcons[key]
-        return <button key={key} aria-pressed={key === kind} className={key === kind ? "selected" : ""}
-          onClick={() => { closeDetail(); filter({ kind: key, page: 1, sorting: [] }) }}><Icon size={16} />{kindChoices[key]}</button>
-      })}</div>}
+    <section className="panel dictionary-results" aria-label="사전 검색 결과">
       <div className="toolbar dictionary-toolbar"><div className="search"><Search size={17} /><input aria-label="검색어"
         placeholder={kind === "mydata_bundles" ? "서비스명, 묶음 코드, 구성 항목 검색" : isMyData ? "본인정보명, 보유기관 검색" : "한글명, 영문명, 약어, 동의어 검색"}
         value={q} onChange={event => { closeDetail(); filter({ q: event.target.value, page: 1 }) }} /></div>
@@ -209,9 +208,14 @@ function Dictionary({ screen, admin, revision, onRevision, token }: { screen: Sc
         }}>{Object.entries(searchSources).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>}
         {!isMyData && <select aria-label="상태 필터" value={status} onChange={event => filter({ status: event.target.value, page: 1 })}><option value="">전체 상태</option>{Object.entries(states).map(([key, value]) => <option key={key} value={key}>{value}</option>)}</select>}
       </div>
+      {screen === "search" && <div className="tabs" role="group" aria-label="사전 종류">{(Object.keys(kindChoices) as SearchKind[]).map(key => {
+        const Icon = kindIcons[key]
+        return <button key={key} aria-pressed={key === kind} className={key === kind ? "selected" : ""}
+          onClick={() => { closeDetail(); filter({ kind: key, page: 1, sorting: [] }) }}><Icon size={16} />{kindChoices[key]}</button>
+      })}</div>}
       {error && <div className="error" role="alert">{error}</div>}
       {!loading && items?.alias_status === "AMBIGUOUS" && <p className="toolbar" role="status">이 동의어와 일치하는 표준이 여러 개입니다.</p>}
-      <div className="table-scroll"><table><thead>{table.getHeaderGroups().map(group => <tr key={group.id}>{group.headers.map(header =>
+      <div className="table-scroll" role="region" aria-label="검색 결과 표" tabIndex={0}><table><thead>{table.getHeaderGroups().map(group => <tr key={group.id}>{group.headers.map(header =>
         <th key={header.id} aria-sort={header.column.getIsSorted() === "asc" ? "ascending" : header.column.getIsSorted() === "desc" ? "descending" : undefined}>
           {header.column.getCanSort() ? <button onClick={header.column.getToggleSortingHandler()}>{flexRender(header.column.columnDef.header, header.getContext())}<ArrowDownUp size={12} /></button> : flexRender(header.column.columnDef.header, header.getContext())}</th>)}</tr>)}</thead>
         <tbody>{!loading && table.getRowModel().rows.map(row => <tr key={row.original.id}>{row.getVisibleCells().map(cell => <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>)}</tr>)}</tbody>
@@ -1036,8 +1040,12 @@ function App() {
   return <div className="shell">
     <aside className="sidebar">
       <div className="brand"><span className="logo"><Database size={19} /></span><strong>데이터 표준사전</strong></div>
-      <nav aria-label="주 메뉴">{nav.map(([key, label, Icon]) =>
-        <button key={key} aria-current={screen === key ? "page" : undefined} onClick={() => navigate(key)}><Icon size={18} />{label}</button>)}</nav>
+      <nav aria-label="주 메뉴">{navGroups.map(group =>
+        <div className="nav-group" key={group.label} role="group" aria-label={group.label}>
+          <p className="nav-label" aria-hidden="true">{group.label}</p>
+          {group.entries.map(([key, label, Icon]) =>
+            <button key={key} aria-current={screen === key ? "page" : undefined} onClick={() => navigate(key)}><Icon size={18} />{label}</button>)}
+        </div>)}</nav>
       <div className="account"><span className="avatar" aria-hidden="true">{user.username.slice(0, 1).toUpperCase()}</span><div><strong>{user.username}</strong><small>{admin ? "관리자" : "조회 사용자"}</small></div>
         <button aria-label="로그아웃" title="로그아웃" onClick={() => api("/logout", "POST").then(() => setUser(null)).catch(err => setError(String(err)))}><LogOut size={16} /></button></div>
     </aside>
