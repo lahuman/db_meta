@@ -1,0 +1,15 @@
+services:
+  proxy:
+    image: nginx:1.28-alpine
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      NGINX_ENVSUBST_FILTER: "^STANDARDS_"
+      STANDARDS_SERVER_NAME: ${STANDARDS_SERVER_NAME:?Set the public DNS hostname}
+      STANDARDS_BIND: ${STANDARDS_BIND:-127.0.0.1}
+      STANDARDS_TLS_PORT: ${STANDARDS_TLS_PORT:-443}
+      STANDARDS_UPSTREAM: ${STANDARDS_UPSTREAM:-127.0.0.1:8000}
+    volumes:
+      - ./standards.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - "${STANDARDS_TLS_DIR:?Set the TLS certificate directory}:/etc/nginx/tls:ro"
+      - "${STANDARDS_ADMIN_NETWORKS_FILE:?Set the administrator CIDR file}:/etc/nginx/admin-networks.conf:ro"

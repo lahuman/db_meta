@@ -1,0 +1,142 @@
+geo $standards_admin {
+    default 0;
+    include /etc/nginx/admin-networks.conf;
+}
+
+map $standards_admin $standards_cookie {
+    default "";
+    1 $http_cookie;
+}
+
+map "$request_method:$standards_admin" $standards_application_access {
+    default 0;
+    "POST:0" 1;
+    "POST:1" 1;
+    "GET:1" 1;
+    "HEAD:1" 1;
+}
+
+map $request_method $standards_post_ip {
+    default "";
+    POST $binary_remote_addr;
+}
+
+limit_req_zone $standards_post_ip zone=standards_login:1m rate=6r/m;
+limit_req_zone $standards_post_ip zone=standards_submit:1m rate=3r/m;
+limit_req_zone $standards_post_ip zone=standards_status:1m rate=30r/m;
+limit_req_zone $standards_post_ip zone=standards_claim:1m rate=6r/m;
+limit_req_zone $binary_remote_addr zone=standards_mcp:5m rate=10r/s;
+
+map $uri $standards_wait {
+    default 1;
+    /api/v1/login 10;
+    /api/v1/mcp-access/requests 20;
+    /api/v1/mcp-access/status 2;
+    /api/v1/mcp-access/claim 10;
+}
+
+map $status $standards_retry_after {
+    default "";
+    429 $standards_wait;
+}
+
+log_format standards '$remote_addr $request_method $uri $status $request_time $limit_req_status';
+
+server {
+    listen ${STANDARDS_BIND}:${STANDARDS_TLS_PORT} ssl;
+    server_name ${STANDARDS_SERVER_NAME};
+    server_tokens off;
+
+    ssl_certificate /etc/nginx/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    access_log /dev/stdout standards;
+    error_log /dev/stderr warn;
+    limit_req_log_level info;
+    limit_req_status 429;
+    error_page 429 = @rate_limit;
+    add_header Retry-After $standards_retry_after always;
+    add_header X-Content-Type-Options nosniff always;
+    client_max_body_size 32m;
+
+    if ($host != "${STANDARDS_SERVER_NAME}") { return 421; }
+
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header Cookie $standards_cookie;
+    proxy_cache off;
+
+    location = / {
+        limit_except GET { deny all; }
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location ^~ /assets/ {
+        limit_except GET { deny all; }
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location = /api/v1/login {
+        if ($standards_admin = 0) { return 403; }
+        if ($request_method != POST) { return 405; }
+        limit_req zone=standards_login burst=4 nodelay;
+        client_max_body_size 16k;
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location = /api/v1/mcp-access/requests {
+        if ($standards_application_access = 0) { return 403; }
+        limit_req zone=standards_submit burst=2 nodelay;
+        client_max_body_size 16k;
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location = /api/v1/mcp-access/status {
+        if ($request_method != POST) { return 405; }
+        limit_req zone=standards_status burst=10 nodelay;
+        client_max_body_size 4k;
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location = /api/v1/mcp-access/claim {
+        if ($request_method != POST) { return 405; }
+        limit_req zone=standards_claim burst=4 nodelay;
+        client_max_body_size 4k;
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location ~ "^/api/v1/(policy|search|records/(words|terms|domains)/[^/]+|(terms|domains)/[^/]+)$" {
+        limit_except GET { deny all; }
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location = /mcp {
+        limit_req zone=standards_mcp burst=20 nodelay;
+        client_max_body_size 1100000;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    # All other API routes, including newly added ones, are internal by default.
+    location /api/v1/ {
+        if ($standards_admin = 0) { return 403; }
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location = /health {
+        if ($standards_admin = 0) { return 403; }
+        proxy_pass http://${STANDARDS_UPSTREAM};
+    }
+
+    location @rate_limit {
+        default_type application/json;
+        return 429 '{"detail":"Too many requests"}';
+    }
+
+    location / { return 404; }
+}

@@ -71,7 +71,7 @@ psql -X -h 127.0.0.1 -p 5432 -U standards -d standards_test -v ON_ERROR_STOP=1 -
 
 ## HTTPS와 프록시
 
-기본 Compose 포트는 루프백에 바인딩됩니다. 운영에서는 TLS를 종료하는 내부 리버스 프록시로 접근을 제공하고 `PUBLIC_URL`을 스킴과 포트가 포함된 브라우저 공개 출처로 지정합니다. 공개 URL의 경로는 루트로 유지합니다. HTTPS 공개 URL에서는 웹 세션 쿠키에 Secure가 붙습니다. 프록시는 `Origin`, `Authorization`, `MCP-Protocol-Version`, `Accept`를 전달하고, 인증 헤더와 로그인 요청 본문을 접근 로그에서 제외해야 합니다. 로그인 엔드포인트에 요청 빈도 제한을 적용하세요. 백엔드 포트와 PostgreSQL은 외부로 직접 노출할 필요가 없습니다.
+기본 Compose 포트는 루프백에 바인딩됩니다. 운영에서는 [Nginx HTTPS 배포 가이드](docs/https-proxy.md)에 따라 공개 주소, 인증서, 관리자 허용망을 설정합니다. 프록시는 관리자 API의 접근망을 제한하고 공개 신청과 MCP에 경로별 요청 제한을 적용합니다.
 
 ## PostgreSQL 백업과 복원
 
