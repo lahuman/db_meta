@@ -199,7 +199,8 @@ def approve_release(db, policy, request, actor):
                         "new_id": new_ids.get(key), "data": data})
     reason = f"{request.release} · {request.reason}"
     confirmed = change_confirmation(policy.revision, updates, None, reason)
-    result = mutate(db, policy, updates, actor, reason, confirmation=confirmed, require_confirmation=True)
+    result = mutate(db, policy, updates, actor, reason, confirmation=confirmed, require_confirmation=True,
+                    public_approval=True)
     for key, row in zip(ordered, result["records"], strict=True):
         previous, previous_upstream = prior.get(key, (None, None))
         publication = incoming[key][1] if key in incoming else None

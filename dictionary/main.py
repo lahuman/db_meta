@@ -2,6 +2,7 @@ import csv
 import json
 import logging
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -20,16 +21,17 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from starlette.routing import Route
 
 from dictionary.access import router as access_router
-from dictionary.auth import COOKIE, PASSWORDS, PUBLIC_URL, admin, credentials_user, csrf, current_user, dictionary_reader, digest, issue, mcp_authorized
+from dictionary.auth import COOKIE, PASSWORDS, PUBLIC_URL, ReadScope, admin, credentials_user, csrf, current_user, dictionary_reader, digest, issue, mcp_read_scope
 from dictionary.contracts import CsvImport, DomainQuery, Edit, PublicRelease, PublicReleaseApproval, Resolve, Search, Target, TermQuery, Validate
 from dictionary.models import Audit, Credential, Session, Term, TermWord, User
 from dictionary.public_release import approve_release, plan_release
 from dictionary.rules import Input, Kind, RuleError
-from dictionary.service import apply_record, check_terms, csv_changes, dictionary, envelope, export_csv, mutate, record, snapshot
+from dictionary.service import apply_record, check_terms, csv_changes, dictionary, envelope, export_csv, mutate, public_record, record, snapshot
 from dictionary.tools import TOOLS, run
 
 
 mcp = Server("data-standards-dictionary", version="1.0.0")
+mcp_scope: ContextVar[ReadScope] = ContextVar("mcp_scope", default="external")
 
 
 @mcp.list_tools()
@@ -48,7 +50,7 @@ async def call_tool(name, arguments):
         if name not in TOOLS:
             raise RuleError("UNKNOWN_TOOL", "등록된 도구 이름을 확인하세요.")
         request = TOOLS[name][0].model_validate(arguments)
-        result = await run_in_threadpool(run, name, request)
+        result = await run_in_threadpool(run, name, request, public_only=mcp_scope.get() == "external")
         return TOOLS[name][1].model_validate(result).model_dump(mode="json")
     except RuleError as error:
         payload = {"code": error.code, "message": str(error), "details": error.details}
@@ -69,14 +71,18 @@ class McpRoute:
             return
         scheme, _, raw = request.headers.get("authorization", "").partition(" ")
         try:
-            authorized = scheme.lower() == "bearer" and await run_in_threadpool(mcp_authorized, raw)
+            read_scope = await run_in_threadpool(mcp_read_scope, raw) if scheme.lower() == "bearer" else None
         except SQLAlchemyError:
             await JSONResponse({"error": "database_unavailable"}, 503)(scope, receive, send)
             return
-        if not authorized:
+        if read_scope is None:
             await JSONResponse({"error": "invalid_token"}, 401, headers={"WWW-Authenticate": 'Bearer scope="standards:read"'})(scope, receive, send)
             return
-        await scope["app"].state.mcp_manager.handle_request(scope, receive, send)
+        context = mcp_scope.set(read_scope)
+        try:
+            await scope["app"].state.mcp_manager.handle_request(scope, receive, send)
+        finally:
+            mcp_scope.reset(context)
 
 
 @asynccontextmanager
@@ -94,7 +100,7 @@ app.include_router(access_router)
 API = "/api/v1"
 Viewer = Annotated[User, Depends(current_user)]
 Admin = Annotated[User, Depends(admin)]
-Reader = Annotated[User | None, Depends(dictionary_reader)]
+Reader = Annotated[ReadScope, Depends(dictionary_reader)]
 
 
 @app.exception_handler(RuleError)
@@ -246,13 +252,13 @@ def revoke_token(key: str, user: Viewer):
 
 
 @app.get(API + "/policy", response_model=TOOLS["get_standard_policy"][1])
-def get_policy(_: Reader, data: Annotated[Target, Query()]):
-    return run("get_standard_policy", data)
+def get_policy(scope: Reader, data: Annotated[Target, Query()]):
+    return run("get_standard_policy", data, public_only=scope == "external")
 
 
 @app.get(API + "/search", response_model=TOOLS["search_dictionary"][1])
-def get_search(_: Reader, data: Annotated[Search, Query()]):
-    return run("search_dictionary", data)
+def get_search(scope: Reader, data: Annotated[Search, Query()]):
+    return run("search_dictionary", data, public_only=scope == "external")
 
 
 @app.post(API + "/resolve", response_model=TOOLS["resolve_terms"][1])
@@ -266,23 +272,26 @@ def post_validate(data: Validate, _: Viewer):
 
 
 @app.get(API + "/terms/{term_id}", response_model=TOOLS["get_term"][1])
-def get_term(_: Reader, data: Annotated[TermQuery, Depends()]):
-    return run("get_term", data)
+def get_term(scope: Reader, data: Annotated[TermQuery, Depends()]):
+    return run("get_term", data, public_only=scope == "external")
 
 
 @app.get(API + "/domains/{domain_id}", response_model=TOOLS["get_domain"][1])
-def get_domain(_: Reader, data: Annotated[DomainQuery, Depends()]):
-    return run("get_domain", data)
+def get_domain(scope: Reader, data: Annotated[DomainQuery, Depends()]):
+    return run("get_domain", data, public_only=scope == "external")
 
 
 @app.get(API + "/records/{kind}/{key}")
-def get_record(kind: Kind, key: str, _: Reader):
+def get_record(kind: Kind, key: str, scope: Reader):
+    public_only = scope == "external"
     with dictionary() as (db, policy):
-        item = snapshot(record(db, kind, key))
+        item = snapshot(record(db, kind, key, public_only=public_only), public_only=public_only)
         if kind in {"words", "domains"}:
             query = select(Term)
             query = (query.where(Term.id.in_(select(TermWord.term_id).where(TermWord.word_id == key)))
                      if kind == "words" else query.where(Term.domain_id == key))
+            if public_only:
+                query = query.where(public_record(Term))
             item["referenced_terms"] = [{"id": row.id, "name": row.name, "status": row.status} for row in db.scalars(query)]
         return envelope(policy, item)
 

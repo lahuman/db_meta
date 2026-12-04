@@ -210,6 +210,35 @@ def test_viewer_csrf_token_expiry_and_revocation(admin, url):
 def test_external_mcp_application_approval_and_revocation(admin, url):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
+    from sqlalchemy import select
+
+    from dictionary.models import Term
+    from dictionary.service import dictionary
+
+    with dictionary(write=True) as (db, _):
+        term = db.scalar(select(Term).where(Term.physical_name == "cust_no"))
+        term.public_approved = True
+        term.domain.public_approved = True
+        for link in term.words:
+            link.word.public_approved = True
+        public_id, domain_id = term.id, term.domain_id
+    private_word = insert(admin, "words", word("외부범위점검단어", "privateaudit", source="INTERNAL", is_type_word=True))
+    private_term = insert(admin, "terms", {
+        "name": private_word["name"], "definition": "내부 활성 용어", "status": "ACTIVE", "source": "INTERNAL",
+        "physical_name": "privateaudit", "domain_id": domain_id, "word_ids": [private_word["id"]],
+    })
+    draft = insert(admin, "terms", {
+        "name": "외부범위점검초안", "definition": "출처만 공공 표준인 초안", "status": "DRAFT", "source": "MOIS_2025_11",
+        "physical_name": "scope_audit_draft", "domain_id": domain_id, "word_ids": [private_word["id"]],
+    })
+    private_domain = insert(admin, "domains", {
+        "name": "외부범위점검도메인", "definition": "내부 초안 도메인", "logical_type": "STRING", "source": "INTERNAL",
+    })
+    hidden = [("terms", private_term), ("terms", draft), ("words", private_word), ("domains", private_domain)]
+    for kind, row in hidden:
+        internal = admin.get(f"/api/v1/records/{kind}/{row['id']}")
+        assert internal.status_code == 200
+        assert internal.json()["result"]["created_by"] == "admin"
 
     path = "/api/v1/mcp-access"
     form = {"applicant": "외부 개발팀", "contact": "agent@example.test", "purpose": "AI Agent 명명규칙 확인"}
@@ -243,9 +272,21 @@ def test_external_mcp_application_approval_and_revocation(admin, url):
         assert applicant.post(path + "/status", json=proof).json()["status"] == "ACTIVE"
         authorization = {"Authorization": "Bearer " + access["token"]}
         matches = applicant.get("/api/v1/search", params={"kind": "terms", "q": "cust_no"}, headers=authorization).json()
-        assert matches["result"]["items"][0]["name"] == "고객번호"
-        term_id = matches["result"]["items"][0]["id"]
-        assert applicant.get(f"/api/v1/records/terms/{term_id}", headers=authorization).status_code == 200
+        item, = matches["result"]["items"]
+        assert (item["name"], item["id"]) == ("고객번호", public_id)
+        assert {"created_by", "updated_by", "created_at", "updated_at", "usage_notes"}.isdisjoint(item)
+        public = applicant.get(f"/api/v1/records/terms/{public_id}", headers=authorization)
+        assert public.status_code == 200 and "created_by" not in public.json()["result"]
+        assert "created_by" in admin.get(f"/api/v1/records/terms/{public_id}").json()["result"]
+        public_domain = applicant.get(f"/api/v1/records/domains/{domain_id}", headers=authorization).json()["result"]
+        assert private_term["id"] not in {term["id"] for term in public_domain["referenced_terms"]}
+        assert "conditions" not in public_domain["mappings"][0]
+        for kind, row in hidden:
+            filtered = applicant.get("/api/v1/search", params={"kind": kind, "q": row["name"]}, headers=authorization)
+            assert filtered.json()["result"]["total"] == 0
+            assert applicant.get(f"/api/v1/records/{kind}/{row['id']}", headers=authorization).status_code == 404
+            if kind in {"terms", "domains"}:
+                assert applicant.get(f"/api/v1/{kind}/{row['id']}", headers=authorization).status_code == 404
         assert applicant.get("/api/v1/tokens", headers=authorization).status_code == 401
         assert applicant.post("/api/v1/changes", json={"reason": "test"}, headers=authorization).status_code == 401
 
@@ -257,7 +298,31 @@ def test_external_mcp_application_approval_and_revocation(admin, url):
                         result = await session.call_tool("resolve_terms", {"logical_names": ["고객번호"],
                                                          "expected_revision": matches["dictionary_revision"]})
                         assert not result.isError
-                        assert result.structuredContent["result"][0]["term"]["term_id"] == term_id
+                        public_term = result.structuredContent["result"][0]["term"]
+                        assert public_term["term_id"] == public_id
+                        for record in [public_term, public_term["domain"], *public_term["words"]]:
+                            assert {"created_by", "updated_by", "created_at", "updated_at", "usage_notes"}.isdisjoint(record)
+                        found = await session.call_tool("search_dictionary", {"kind": "terms", "q": private_term["name"]})
+                        assert found.structuredContent["result"]["total"] == 0
+                        for kind, row in hidden:
+                            if kind in {"terms", "domains"}:
+                                key = "term" if kind == "terms" else "domain"
+                                missing = await session.call_tool(f"get_{key}", {f"{key}_id": row["id"]})
+                                assert missing.isError and json.loads(missing.content[0].text)["code"] == "NOT_FOUND"
+                        internal_names = await session.call_tool("resolve_terms", {"logical_names": [private_term["name"]]})
+                        assert internal_names.structuredContent["result"][0]["status"] == "NOT_FOUND"
+                        code_names = await session.call_tool("resolve_code_names", {"code_names": [private_term["physical_name"]]})
+                        assert code_names.structuredContent["result"][0]["status"] == "NOT_FOUND"
+                        private_ddl = await session.call_tool("validate_schema", {"columns": [{
+                            "term_id": private_term["id"], "physical_name": private_term["physical_name"], "physical_type": "varchar(20)",
+                        }]})
+                        failure = private_ddl.structuredContent["result"]
+                        assert failure["applied"] == [] and failure["violations"][0]["rule_code"] == "UNKNOWN_TERM_ID"
+                        approved_ddl = await session.call_tool("validate_schema", {
+                            "ddl": "CREATE TABLE audit_scope (cust_no varchar(20))",
+                            "expected_revision": matches["dictionary_revision"],
+                        })
+                        assert approved_ddl.structuredContent["result"]["status"] == "PASS"
         anyio.run(resolve_approved_token)
 
         assert admin.post(review, json={"action": "revoke"}).json()["status"] == "REVOKED"
@@ -670,3 +735,64 @@ def test_public_release_preview_and_selected_approval(admin):
     assert current["definition"] == "개정된 정의"
     changed_file = request | {"snapshot": request["snapshot"] | {"workbook_sha256": "b" * 64}}
     assert admin.post("/api/v1/public-releases/preview", json=changed_file).json()["code"] == "RELEASE_CHECKSUM_MISMATCH"
+
+    from dictionary.models import Session, Word
+    from dictionary.rules import WordInput
+
+    with Session() as db:
+        assert db.get(Word, current["id"]).public_approved
+    edit_data = {key: current[key] for key in WordInput.model_fields}
+    edited = edit(admin, "words", edit_data | {"definition": "실무 내부 변경"}, current)
+    assert edited.status_code == 200
+    with Session() as db:
+        assert not db.get(Word, current["id"]).public_approved
+
+
+def test_public_scope_backfills_only_approved_versions():
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    import sqlalchemy as sa
+
+    revision = import_module("migrations.versions.0006_public_read_scope")
+    metadata = sa.MetaData()
+    records = {kind: sa.Table(
+        kind, metadata, sa.Column("id", sa.String, primary_key=True), sa.Column("status", sa.String),
+        sa.Column("source", sa.String), sa.Column("record_version", sa.Integer),
+    ) for kind in ("words", "domains", "terms")}
+    audit = sa.Table("audit", metadata, sa.Column("record_id", sa.String), sa.Column("kind", sa.String),
+                     sa.Column("revision", sa.Integer), sa.Column("reason", sa.String), sa.Column("after", sa.JSON))
+    engine = sa.create_engine("sqlite://")
+    try:
+        with engine.begin() as db:
+            metadata.create_all(db)
+            seed_approval = {"revision": 1, "reason": revision.SEED_REASON, "after": {"record_version": 1}}
+            newer_source = "MOIS_2026_11"
+            db.execute(audit.insert(), [
+                {**seed_approval, "kind": "words", "record_id": "seed"},
+                {**seed_approval, "kind": "words", "record_id": "edited"},
+                {**seed_approval, "kind": "domains", "record_id": "mapping"},
+                {"kind": "domains", "record_id": "mapping", "revision": 2, "reason": revision.MAPPING_REASON,
+                 "after": {"record_version": 2}},
+                {"kind": "public_release", "record_id": "release", "revision": 3, "reason": "승인",
+                 "after": {"key": ["terms", "새용어"], "record": {
+                     "record_version": 1, "status": "ACTIVE", "source": newer_source}}},
+            ])
+            db.execute(records["words"].insert(), [
+                {"id": key, "record_version": version, "status": "ACTIVE", "source": revision.SEED_SOURCE}
+                for key, version in [("seed", 1), ("edited", 2), ("source-only", 1)]
+            ])
+            db.execute(records["domains"].insert(), {"id": "mapping", "record_version": 2, "status": "ACTIVE",
+                                                     "source": revision.SEED_SOURCE})
+            db.execute(records["terms"].insert(), {"id": "release", "record_version": 1, "status": "ACTIVE",
+                                                   "source": newer_source})
+            with Operations.context(MigrationContext.configure(db)):
+                revision.upgrade()
+            assert dict(db.execute(sa.text("SELECT id, public_approved FROM words")).all()) == {
+                "seed": 1, "edited": 0, "source-only": 0,
+            }
+            assert db.scalar(sa.text("SELECT public_approved FROM domains")) == 1
+            assert db.scalar(sa.text("SELECT public_approved FROM terms")) == 1
+    finally:
+        engine.dispose()

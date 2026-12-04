@@ -21,6 +21,21 @@ from dictionary.rules import DDL_DBMS, INPUTS, RuleError, compose, identifier_is
 
 
 MODELS = {"words": Word, "terms": Term, "domains": Domain}
+PUBLIC_FIELDS = {
+    Word: {"korean_name", "english_name", "abbreviation", "synonyms", "is_type_word"},
+    Domain: {"logical_type", "length", "length_unit", "precision", "scale", "allowed_values",
+             "format_description", "mappings"},
+    Term: {"logical_name", "physical_name", "domain_id", "word_ids", "synonyms"},
+}
+PUBLIC_RECORD_FIELDS = {"id", "name", "definition", "status", "source", "record_version"}
+PUBLIC_MAPPING_FIELDS = {"dbms", "verified_version", "physical_type", "length", "precision", "scale", "verification"}
+
+
+def public_record(model):
+    active = (model.status == "ACTIVE") & model.public_approved.is_(True)
+    if model is Term:
+        return active & Term.domain.has(public_record(Domain)) & ~Term.words.any(~TermWord.word.has(public_record(Word)))
+    return active
 
 
 @contextmanager
@@ -42,28 +57,35 @@ def envelope(policy, result):
     return {"schema_version": "1.0", "dictionary_revision": policy.revision, "result": result, "warnings": []}
 
 
-def snapshot(record):
-    values = {field.name: getattr(record, field.name) for field in record.__table__.columns}
+def snapshot(record, *, public_only=False):
+    values = {field.name: getattr(record, field.name) for field in record.__table__.columns
+              if field.name != "public_approved"}
     if isinstance(record, Word):
         values["korean_name"] = record.name
     if isinstance(record, Term):
         values.update(logical_name=record.name, word_ids=[link.word_id for link in record.words])
     if isinstance(record, Domain):
         values["mappings"] = [
-            {field.name: getattr(row, field.name) for field in row.__table__.columns if field.name != "domain_id"}
+            {field.name: getattr(row, field.name) for field in row.__table__.columns
+             if field.name != "domain_id" and (not public_only or field.name in PUBLIC_MAPPING_FIELDS)}
             for row in sorted(record.mappings, key=lambda row: row.dbms)
         ]
+    if public_only:
+        allowed = PUBLIC_RECORD_FIELDS | PUBLIC_FIELDS[type(record)]
+        return {key: value for key, value in values.items() if key in allowed}
     return values
 
 
-def record(db, kind, key):
-    row = db.get(MODELS[kind], key)
+def record(db, kind, key, *, public_only=False):
+    model = MODELS[kind]
+    row = (db.scalar(select(model).where(model.id == key, public_record(model)))
+           if public_only else db.get(model, key))
     if row is None:
         raise RuleError("NOT_FOUND", "항목을 찾을 수 없습니다.", {"id": key}, 404)
     return row
 
 
-def apply_record(db, kind, key, version, data, actor, *, new_id=None):
+def apply_record(db, kind, key, version, data, actor, *, new_id=None, public_approval=False):
     data = INPUTS[kind].model_validate(data)
     values = data.model_dump()
     values["name"] = unicodedata.normalize("NFC", data.name)
@@ -94,6 +116,7 @@ def apply_record(db, kind, key, version, data, actor, *, new_id=None):
             link.word_id = word_id
     for name, value in values.items():
         setattr(row, name, value)
+    row.public_approved = public_approval and row.status == "ACTIVE"
     row.updated_by = actor
     db.add(row)
     db.flush()
@@ -129,7 +152,8 @@ def change_confirmation(revision, changes, naming, reason):
     return hashlib.sha256(json.dumps([revision, changes, naming, reason], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None, naming=None, require_confirmation=False):
+def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None, naming=None,
+           require_confirmation=False, *, public_approval=False):
     if not reason.strip():
         raise RuleError("REASON_REQUIRED", "변경 사유를 입력하세요.")
     signature = change_confirmation(policy.revision, changes, naming, reason)
@@ -138,7 +162,7 @@ def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None,
     for change in changes:
         kind, key = change["kind"], change.get("id")
         row, before = apply_record(db, kind, key, change.get("record_version"), change["data"], actor,
-                                   new_id=change.get("new_id"))
+                                   new_id=change.get("new_id"), public_approval=public_approval)
         after = snapshot(row)
         audit.append((kind, row.id, before, after))
         fields = {
@@ -179,7 +203,7 @@ def mutate(db, policy, changes, actor, reason, preview=False, confirmation=None,
     return {"records": [after for _, _, _, after in audit], "affected_term_ids": sorted(impacts)}
 
 
-def search(db, kind, q, status, page, page_size, sort, descending, source=None):
+def search(db, kind, q, status, page, page_size, sort, descending, source=None, *, public_only=False):
     if kind in MYDATA_KINDS or (kind is None and source == MYDATA_SOURCE):
         return search_public_mydata(db, kind, source, q, status, page, page_size, sort, descending)
     needle = normalize(q)
@@ -198,6 +222,8 @@ def search(db, kind, q, status, page, page_size, sort, descending, source=None):
             statement = statement.where(model.status == status)
         if source:
             statement = statement.where(model.source == source)
+        if public_only:
+            statement = statement.where(public_record(model))
         for row in db.execute(statement).mappings():
             direct = not needle or any(needle in normalize(row[key]) for key in names)
             aliases = [(value, normalize(value)) for value in row.get("synonyms", [])] if needle else []
@@ -219,7 +245,8 @@ def search(db, kind, q, status, page, page_size, sort, descending, source=None):
     items = []
     for _, group, key, _, alias, direct in window:
         row = records[group, key]
-        item = {"kind": group, **snapshot(row), "matched_synonyms": alias, "matched_by": "STANDARD" if direct else "ALIAS"}
+        item = {"kind": group, **snapshot(row, public_only=public_only), "matched_synonyms": alias,
+                "matched_by": "STANDARD" if direct else "ALIAS"}
         if group == "terms":
             item["postgresql_type"] = mapping_for(row.domain, "postgresql").get("physical_type")
             item["code_name"] = format_code_name(row.physical_name, "lowerCamel")
@@ -229,12 +256,13 @@ def search(db, kind, q, status, page, page_size, sort, descending, source=None):
             "alias_status": "AMBIGUOUS" if len(alias_targets) > 1 else None, "alias_targets": alias_targets}
 
 
-def mapping_for(domain, target):
+def mapping_for(domain, target, *, public_only=False):
     mapping = next((row for row in domain.mappings if row.dbms == target), None)
     result = {"target_dbms": target, "mapping_status": "UNSUPPORTED_MAPPING"}
     if mapping is None:
         return result
-    result.update({field.name: getattr(mapping, field.name) for field in mapping.__table__.columns if field.name != "domain_id"})
+    result.update({field.name: getattr(mapping, field.name) for field in mapping.__table__.columns
+                   if field.name != "domain_id" and (not public_only or field.name in PUBLIC_MAPPING_FIELDS)})
     if target != "postgresql":
         result["mapping_status"] = "STORED_ONLY"
     elif mapping.verification == "CONDITIONAL" or (mapping.verification == "VERIFIED" and mapping.conditions):
@@ -261,19 +289,21 @@ def format_code_name(physical_name, style):
     return pascal if style == "upperCamel" else pascal[0].lower() + pascal[1:]
 
 
-def term_detail(row, target, code_style="lowerCamel"):
-    mapping = mapping_for(row.domain, target)
+def term_detail(row, target, code_style="lowerCamel", *, public_only=False):
+    mapping = mapping_for(row.domain, target, public_only=public_only)
     replacement = {"term_id": row.replacement_term_id} if row.replacement_term_id else None
     code_name = format_code_name(row.physical_name, code_style)
-    return {**snapshot(row), "term_id": row.id, "logical_name": row.name,
+    return {**snapshot(row, public_only=public_only), "term_id": row.id, "logical_name": row.name,
             "code_name": code_name, "code_style": code_style,
             "ready_for_code_naming": row.status == "ACTIVE" and code_name is not None,
-            "words": [{"word_id": link.word_id, "position": link.position, **snapshot(link.word)} for link in row.words],
-            "domain": snapshot(row.domain), "replacement": replacement, **mapping,
+            "words": [{"word_id": link.word_id, "position": link.position, **snapshot(link.word, public_only=public_only)}
+                      for link in row.words],
+            "domain": snapshot(row.domain, public_only=public_only),
+            **({} if public_only else {"replacement": replacement}), **mapping,
             "ready_for_generation": row.status == "ACTIVE" and mapping["mapping_status"] == "SUPPORTED"}
 
 
-def resolve(db, policy, names, target, code_style="lowerCamel"):
+def resolve(db, policy, names, target, code_style="lowerCamel", *, public_only=False):
     normalized = [normalize(name) for name in names]
     keys = [lookup_digest(name) for name in normalized]
     matches = {}
@@ -284,6 +314,8 @@ def resolve(db, policy, names, target, code_style="lowerCamel"):
                LookupKey.digest.in_(keys), Term.status.in_(("ACTIVE", "DEPRECATED")))
         .order_by(Term.name, Term.id)
     )
+    if public_only:
+        statement = statement.where(public_record(Term))
     for term, kind, digest in db.execute(statement):
         status = ("DEPRECATED" if term.status == "DEPRECATED" else
                   "ALIAS_MATCH" if kind == "term_synonym" else "EXACT_MATCH")
@@ -298,18 +330,20 @@ def resolve(db, policy, names, target, code_style="lowerCamel"):
                 break
         if found:
             if len(found) == 1:
-                detail = term_detail(found[0], target, code_style)
+                detail = term_detail(found[0], target, code_style, public_only=public_only)
                 results.append({"input": name, "status": status, "reason": status, "term": detail,
                                 "ready_for_generation": detail["ready_for_generation"], "mapping_status": detail["mapping_status"],
                                 "ready_for_code_naming": detail["ready_for_code_naming"]})
             else:
-                results.append({"input": name, "status": "AMBIGUOUS", "reason": status, "terms": [term_detail(term, target, code_style) for term in found],
+                results.append({"input": name, "status": "AMBIGUOUS", "reason": status,
+                                "terms": [term_detail(term, target, code_style, public_only=public_only) for term in found],
                                 "ready_for_generation": False, "mapping_status": "NOT_APPLICABLE"})
             continue
-        words = decomposition_words(db, compact)
+        words = decomposition_words(db, compact, public_only=public_only)
         segments = [(normalize(word.name).replace(" ", ""), word) for word in words
                     if normalize(word.name).replace(" ", "")]
-        forbidden = [(normalize(alias).replace(" ", ""), word, guidance) for word in words for alias, guidance in word.forbidden_aliases.items() if normalize(alias)]
+        forbidden = [(normalize(alias).replace(" ", ""), word, guidance) for word in words
+                     for alias, guidance in word.forbidden_aliases.items() if normalize(alias) and not public_only]
         blocked = [{"alias": alias, "word_id": word.id, "replacement": word.name, "guidance": guidance}
                    for alias, word, guidance in forbidden if alias in compact]
         reached = {0}
@@ -330,13 +364,13 @@ def resolve(db, policy, names, target, code_style="lowerCamel"):
 
         paths = split(0) if compact else []
         candidates = []
-        options = candidate_domains(db, {path[-1].id for path in paths})
+        options = candidate_domains(db, {path[-1].id for path in paths}, public_only=public_only)
         for path in paths:
             physical = compose(path, policy.naming)
             choices = options.get(path[-1].id, [])
             candidates.append({
                 "physical_name": physical, "word_ids": [word.id for word in path],
-                "words": [snapshot(word) for word in path],
+                "words": [snapshot(word, public_only=public_only) for word in path],
                 "identifier_issue": identifier_issue(physical, policy.naming, policy.naming == "upper") if target == "postgresql" else None,
                 "domain_options": [{"domain_id": key, "name": label, "reason": "SAME_FINAL_WORD_IN_ACTIVE_TERM"} for key, label in choices],
             })
@@ -347,16 +381,18 @@ def resolve(db, policy, names, target, code_style="lowerCamel"):
     return results
 
 
-def resolve_code_names(db, names, target, code_style):
+def resolve_code_names(db, names, target, code_style, *, public_only=False):
     normalized = [unicodedata.normalize("NFKC", name) for name in names]
     keys = {name.lower().replace("_", "") for name in normalized if format_code_name(name, "snake") is not None}
     grouped = {}
     if keys:
-        terms = db.scalars(select(Term).where(
+        statement = select(Term).where(
             Term.status.in_(("ACTIVE", "DEPRECATED")),
             func.lower(func.replace(Term.physical_name, "_", "")).in_(keys),
-        ).order_by(Term.name, Term.id))
-        for term in terms:
+        ).order_by(Term.name, Term.id)
+        if public_only:
+            statement = statement.where(public_record(Term))
+        for term in db.scalars(statement):
             if format_code_name(term.physical_name, "snake") is not None:
                 grouped.setdefault(term.physical_name.lower().replace("_", ""), []).append(term)
 
@@ -381,32 +417,36 @@ def resolve_code_names(db, names, target, code_style):
         result = {"input": name, "status": "NOT_FOUND", "reason": "UNREGISTERED_CODE_NAME",
                   "mapping_status": "NOT_APPLICABLE", "ready_for_generation": False, "ready_for_code_naming": False}
         if len(found) == 1:
-            detail = term_detail(found[0], target, code_style)
+            detail = term_detail(found[0], target, code_style, public_only=public_only)
             status = "ALIAS_MATCH" if reason == "NORMALIZED_CODE_NAME" else "EXACT_MATCH"
             result.update(status=status if found[0].status == "ACTIVE" else "DEPRECATED", reason=reason,
                           term=detail, mapping_status=detail["mapping_status"], ready_for_generation=detail["ready_for_generation"],
                           ready_for_code_naming=detail["ready_for_code_naming"])
         elif found:
-            result.update(status="AMBIGUOUS", reason=reason, terms=[term_detail(term, target, code_style) for term in found])
+            result.update(status="AMBIGUOUS", reason=reason,
+                          terms=[term_detail(term, target, code_style, public_only=public_only) for term in found])
         results.append(result)
     return results
 
 
-def decomposition_words(db, compact):
+def decomposition_words(db, compact, *, public_only=False):
     if not compact:
         return []
     substring_position = func.instr if db.bind.dialect.name == "sqlite" else func.strpos
     ids = select(LookupKey.record_id).where(
-        LookupKey.kind.in_(("word_name", "word_forbidden")),
+        LookupKey.kind.in_(("word_name",) if public_only else ("word_name", "word_forbidden")),
         LookupKey.value != "",
         substring_position(compact, LookupKey.value) > 0,
     )
-    return list(db.scalars(select(Word).where(
+    statement = select(Word).where(
         Word.status == "ACTIVE", Word.id.in_(ids),
-    ).order_by(Word.name, Word.id)))
+    ).order_by(Word.name, Word.id)
+    if public_only:
+        statement = statement.where(public_record(Word))
+    return list(db.scalars(statement))
 
 
-def candidate_domains(db, word_ids):
+def candidate_domains(db, word_ids, *, public_only=False):
     if not word_ids:
         return {}
     later = aliased(TermWord)
@@ -420,13 +460,15 @@ def candidate_domains(db, word_ids):
         .where(TermWord.word_id.in_(word_ids), Term.status == "ACTIVE", ~has_later_word)
         .distinct()
     )
+    if public_only:
+        query = query.where(public_record(Term))
     result = {}
     for word_id, domain_id, name in db.execute(query):
         result.setdefault(word_id, []).append((domain_id, name))
     return {word_id: sorted(choices) for word_id, choices in result.items()}
 
 
-def validate(db, policy, columns, target):
+def validate(db, policy, columns, target, *, public_only=False):
     issues, applied = [], []
     seen = set()
     ids = {col.term_id for col in columns if col.term_id}
@@ -441,11 +483,11 @@ def validate(db, policy, columns, target):
             (LookupKey.kind == "term_physical") & LookupKey.digest.in_(physical_keys),
         ))
         filters.append(Term.id.in_(selector))
-    terms = db.scalars(select(Term).options(lazyload(Term.words)).where(
-        or_(*filters),
-    ))
+    statement = select(Term).options(lazyload(Term.words)).where(or_(*filters))
+    if public_only:
+        statement = statement.where(public_record(Term))
     by_id, by_name, by_physical = {}, {}, {}
-    for term in terms:
+    for term in db.scalars(statement):
         by_id[term.id] = term
         by_name.setdefault(normalize(term.name), term)
         by_physical[term.physical_name] = term

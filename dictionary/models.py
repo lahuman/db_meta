@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, ForeignKey, Index, String, create_engine, text
+from sqlalchemy import BigInteger, ForeignKey, Index, String, create_engine, false, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 from sqlalchemy.types import JSON
 
@@ -27,6 +27,7 @@ class Record:
     definition: Mapped[str]
     status: Mapped[str]
     source: Mapped[str]
+    public_approved: Mapped[bool] = mapped_column(default=False, server_default=false())
     record_version: Mapped[int] = mapped_column(default=1)
     created_by: Mapped[str]
     updated_by: Mapped[str]

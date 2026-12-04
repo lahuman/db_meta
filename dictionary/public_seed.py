@@ -61,7 +61,7 @@ def seed_public(db, policy, actor):
                 links.extend({"term_id": record_id, "position": index, "word_id": word_id}
                              for index, word_id in enumerate(values.pop("word_ids"), 1))
                 after["logical_name"] = checked.name
-            records.append(values)
+            records.append({**values, "public_approved": True})
             keys.extend(lookup_entries(kind, record_id, values))
             audit.append({**audit_fields, "record_id": record_id, "kind": kind, "after": after})
         db.execute(insert(model), records)

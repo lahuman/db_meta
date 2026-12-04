@@ -2,6 +2,7 @@ import hashlib
 import os
 import secrets
 import time
+from typing import Literal
 from uuid import uuid4
 
 from argon2 import PasswordHasher
@@ -16,6 +17,7 @@ PASSWORDS = PasswordHasher()
 DUMMY = PASSWORDS.hash(secrets.token_urlsafe(32))
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")
 COOKIE = "standards_session"
+ReadScope = Literal["internal", "external"]
 
 
 def digest(token):
@@ -44,24 +46,29 @@ def authenticate(raw, scope):
         return db.get(User, cred.owner)
 
 
-def mcp_authorized(raw):
+def mcp_read_scope(raw) -> ReadScope | None:
     if not raw or len(raw) > 128:
-        return False
+        return None
     if authenticate(raw, "standards:read") is not None:
-        return True
+        return "internal"
     with Session() as db:
         record = db.scalar(select(McpAccessRequest).where(McpAccessRequest.token_digest == digest(raw)))
-        return bool(record and record.decision == "APPROVED" and record.claimed_at is not None
-                    and record.revoked_at is None and (record.expires_at is None or record.expires_at > time.time()))
+        if (record and record.decision == "APPROVED" and record.claimed_at is not None
+                and record.revoked_at is None and (record.expires_at is None or record.expires_at > time.time())):
+            return "external"
+    return None
 
 
-def dictionary_reader(request: Request):
+def dictionary_reader(request: Request) -> ReadScope:
     authorization = request.headers.get("authorization")
     if authorization is None:
-        return current_user(request)
+        current_user(request)
+        return "internal"
     scheme, _, raw = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not mcp_authorized(raw):
+    scope = mcp_read_scope(raw) if scheme.lower() == "bearer" else None
+    if scope is None:
         raise HTTPException(401, "유효한 읽기 전용 토큰을 입력하세요.")
+    return scope
 
 
 def csrf(request: Request):

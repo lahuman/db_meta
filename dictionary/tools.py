@@ -5,9 +5,9 @@ from sqlalchemy import select
 
 from dictionary.contracts import CodeStyle, DomainQuery, Resolve, ResolveCodeNames, Search, Target, TermQuery, Validate
 from dictionary.ddl import extract_columns
-from dictionary.models import Mapping
+from dictionary.models import Domain, Mapping
 from dictionary.rules import DDL_DBMS
-from dictionary.service import dictionary, envelope, mapping_for, record, resolve, resolve_code_names, search, snapshot, term_detail, validate
+from dictionary.service import dictionary, envelope, mapping_for, public_record, record, resolve, resolve_code_names, search, snapshot, term_detail, validate
 
 
 GUIDE = (
@@ -102,7 +102,7 @@ class TermResult(Detail):
     domain_id: str
     domain: Detail
     words: list[Detail]
-    usage_notes: str
+    usage_notes: str | None = Field(default=None, exclude_if=lambda value: value is None)
     ready_for_generation: bool
     mapping_status: str
     target_dbms: str
@@ -148,29 +148,34 @@ TOOLS = {
 }
 
 
-def run(name, request):
+def run(name, request, *, public_only=False):
     with dictionary(expected_revision=getattr(request, "expected_revision", None)) as (db, policy):
         target = getattr(request, "target_dbms", "postgresql")
         if name == "get_standard_policy":
+            mappings = select(Mapping.dbms).distinct().order_by(Mapping.dbms)
+            if public_only:
+                mappings = mappings.where(Mapping.domain_id.in_(select(Domain.id).where(public_record(Domain))))
             result = {"naming": policy.naming, "target_dbms": target, "validated_dbms": list(DDL_DBMS),
-                      "stored_dbms": list(db.scalars(select(Mapping.dbms).distinct().order_by(Mapping.dbms))),
+                      "stored_dbms": list(db.scalars(mappings)),
                       "mapping_storage": "additional DBMS accepted", "identifier_bytes": 63 if target == "postgresql" else None,
                       "quote_uppercase": target == "postgresql" and policy.naming == "upper", "guide": GUIDE}
         elif name == "search_dictionary":
-            result = search(db, **request.model_dump(exclude={"expected_revision"}))
+            result = search(db, **request.model_dump(exclude={"expected_revision"}), public_only=public_only)
         elif name == "get_term":
-            result = term_detail(record(db, "terms", request.term_id), target, request.code_style)
+            term = record(db, "terms", request.term_id, public_only=public_only)
+            result = term_detail(term, target, request.code_style, public_only=public_only)
         elif name == "get_domain":
-            domain = record(db, "domains", request.domain_id)
-            result = {**snapshot(domain), "domain_id": domain.id, **mapping_for(domain, target)}
+            domain = record(db, "domains", request.domain_id, public_only=public_only)
+            result = {**snapshot(domain, public_only=public_only), "domain_id": domain.id,
+                      **mapping_for(domain, target, public_only=public_only)}
         elif name == "resolve_terms":
-            result = resolve(db, policy, request.logical_names, target, request.code_style)
+            result = resolve(db, policy, request.logical_names, target, request.code_style, public_only=public_only)
         elif name == "resolve_code_names":
-            result = resolve_code_names(db, request.code_names, target, request.code_style)
+            result = resolve_code_names(db, request.code_names, target, request.code_style, public_only=public_only)
         else:
             if request.ddl is not None:
                 columns = extract_columns(request.ddl, target)
             else:
                 columns = request.columns or [column.model_copy(update={"table": table.name}) for table in request.tables for column in table.columns]
-            result = validate(db, policy, columns, target)
+            result = validate(db, policy, columns, target, public_only=public_only)
         return envelope(policy, result)
